@@ -44,6 +44,10 @@ while :; do
         --script=/usr/local/opnsense/scripts/OPNsense/Openconnect/vpnc-instance.sh \
         --config="${CONF}" "https://${SERVER}" < "${SECRET}" &
     OCPID=$!
+    # Keep the manager-facing pidfile current: status/Services widget and
+    # stop_instance() both read this file, and after a respawn the child
+    # pid changes while the daemon wrapper pid stays the same.
+    echo "$OCPID" > "/var/run/openconnect.${IFACE}.pid"
 
     # Watch the child: exit on stop flag, hang (no tunnel) or death.
     # grace: give openconnect time to establish the session (incl. the
@@ -62,7 +66,7 @@ while :; do
         fi
         if [ "$grace" -le 0 ]; then
             tunnel_healthy || {
-                syslog -s -l user.err -k openconnect \
+                logger -t openconnect -p user.err \
                     "instance ${IFACE}: tunnel unhealthy while process alive; killing pid ${OCPID}"
                 kill -9 "$OCPID" 2>/dev/null
                 # also reap any stuck vpnc-script child holding the device
@@ -85,7 +89,7 @@ while :; do
     # 10s, 20s, 30s... capped at 60s
     delay=$((attempt * 10))
     [ "$delay" -gt 60 ] && delay=60
-    syslog -s -l user.notice -k openconnect \
+    logger -t openconnect -p user.notice \
         "instance ${IFACE}: openconnect ended; reconnect in ${delay}s"
     sleep "$delay"
 done

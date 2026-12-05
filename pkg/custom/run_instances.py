@@ -6,7 +6,10 @@ client per instance: its own conf/secret, tunnel device, ocvpn group member,
 pidfile, log and saved WAN default route.  Each instance keeps the physical
 WAN default route intact (see vpnc-instance.sh).
 
-Usage: run_instances.py (start|stop|restart|status)
+Usage: run_instances.py (start|stop|restart|sync|status)
+
+All mutating actions run under a global flock so concurrent configd
+actions and manual CLI calls cannot interleave mid-reconciliation.
 """
 import os
 import re
@@ -15,6 +18,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+import fcntl
 
 CONFDIR = '/usr/local/etc/openconnect'
 RUNNER = '/usr/local/opnsense/scripts/OPNsense/Openconnect/run-instance.sh'
@@ -104,12 +108,35 @@ def nat_desc(iface):
     return 'LAN to remote via OpenConnect tunnel %s MASQ' % iface
 
 
+class _Lock:
+    """Global flock guarding all mutating manager actions (start/stop/
+    restart/sync).  Prevents configd-driven sync from interleaving with a
+    manual restart, which could double-start or orphan an instance."""
+    PATH = '/var/run/openconnect-manager.lock'
+
+    def __init__(self):
+        self._fh = None
+
+    def __enter__(self):
+        self._fh = open(self.PATH, 'w')
+        fcntl.flock(self._fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self._fh, fcntl.LOCK_UN)
+        self._fh.close()
+        self._fh = None
+
+def _mutate_lock():
+    return _Lock()
+
 def wait_for_routes(targets, timeout=25):
     '''Poll the routing table until every tunnel in <targets> either has at
-    least one pushed route or <timeout> seconds elapse.  Replaces a blind
-    fixed sleep so NAT is written against a settled (or definitively empty)
-    route table, which makes slow-connecting servers reliable and fast ones
-    return immediately.'''
+    least one pushed route or <timeout> seconds elapse.  Returns the number
+    of targets still without routes after the wait, so callers can log or
+    react per-instance.  Targets are checked independently: one slow or
+    broken instance never extends the wait for the others beyond <timeout>,
+    and healthy ones short-circuit as soon as their routes appear.'''
     deadline = time.time() + timeout
     pending = set(targets)
     while pending and time.time() < deadline:
@@ -117,6 +144,7 @@ def wait_for_routes(targets, timeout=25):
         pending -= done
         if pending:
             time.sleep(2)
+    return pending
 
 
 def sync_nat(instances):
@@ -557,31 +585,61 @@ def start_instance(inst):
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ('start', 'stop', 'restart',
                                                  'status', 'sync'):
-        print('usage: run_instances.py (start|stop|restart|status)')
+        print('usage: run_instances.py (start|stop|restart|sync|status)')
         return 1
     action = sys.argv[1]
+
+    # status is read-only: no lock needed.  All mutating actions serialize
+    # on the global flock so a configd-driven sync cannot interleave with a
+    # manual restart and leave an instance double-started or orphaned.
+    with _mutate_lock():
+        return _run_action(action)
+
+
+def _run_action(action):
     instances = load_instances()
     cleanup_legacy()
 
-    # Tear down first for stop/restart so the post-action NAT reconcile sees the
-    # real (post-connect) routing table instead of a stale one.
-    if action in ('stop', 'restart'):
+    if action == 'stop':
         for inst in instances:
             stop_instance(inst)
 
     if action in ('start', 'restart'):
+        # restart reuses the sync semantics: only stop instances that are
+        # not running, misconfigured or have a changed conf file; healthy
+        # untouched tunnels keep their session (no needless reconnect).
         started = 0
+        active_ifaces = set()
         for inst in instances:
-            if not inst['enabled']:
+            active_ifaces.add(inst['iface'])
+            pid = running(inst)
+            if not inst['enabled'] or not inst['server'] or not inst['user']:
+                if pid:
+                    stop_instance(inst)
                 continue
-            if not inst['server'] or not inst['user']:
+            conf_path = os.path.join(CONFDIR, '%s.conf' % inst['iface'])
+            new_conf = render_unispoke_conf(inst) if is_unispoke(inst) else render_conf(inst)
+            old_conf = None
+            if os.path.exists(conf_path):
+                with open(conf_path) as f:
+                    old_conf = f.read()
+            if pid and old_conf == new_conf:
                 continue
-            if running(inst):
+            if pid:
                 stop_instance(inst)
             start_instance(inst)
             started += 1
+        # stop instances that disappeared from the config entirely
+        for conf in glob.glob(os.path.join(CONFDIR, '*.conf')):
+            iface = os.path.splitext(os.path.basename(conf))[0]
+            if iface not in active_ifaces:
+                ghost = dict(instances[0]) if instances else {
+                    'iface': iface, 'tun': '', 'uuid': '', 'server': '',
+                }
+                ghost['iface'] = iface
+                stop_instance(ghost)
         wait_for_routes([i['iface'] for i in instances if i['enabled']
-                       and i['server'] and i['user']])
+                         and i['server'] and i['user']])
         sync_service_pidfile(instances)
         print('%d instance(s) started' % started)
 
