@@ -7,6 +7,13 @@
 #
 # TUNDEV is provided by openconnect when it calls this script.  We map it back
 # to the instance id via a map file written by run_instances.py.
+#
+# NOTE: on disconnect we deliberately do NOT destroy the tunnel interface.
+# `ifconfig <tun> destroy` blocks in the kernel (tun_cond) until every open
+# fd on the device is closed, but our own parent openconnect still holds the
+# fd while waiting for this script to return -> deadlock.  The runner script
+# destroys the interface before the next connect attempt, when openconnect
+# has already exited.
 
 export INTERNAL_IP4_DNS=
 
@@ -19,11 +26,11 @@ restore_wan_default()
 {
 	[ -n "$WAN_GW_FILE" ] || return 0
 	[ -s "$WAN_GW_FILE" ] || return 0
-	_wan_gw=$(awk 'NR==1{print $1}' "$WAN_GW_FILE")
-	_wan_if=$(awk 'NR==2{print $1}' "$WAN_GW_FILE")
+	_wan_gw=$(awk "NR==1{print \$1}" "$WAN_GW_FILE")
+	_wan_if=$(awk "NR==2{print \$1}" "$WAN_GW_FILE")
 	[ -n "$_wan_gw" ] || return 0
-	_cur_gw=$(netstat -rn -f inet | awk '$1 == "default" { print $2; exit }')
-	_cur_if=$(netstat -rn -f inet | awk '$1 == "default" { print $NF; exit }')
+	_cur_gw=$(netstat -rn -f inet | awk "\$1 == \"default\" { print \$2; exit }")
+	_cur_if=$(netstat -rn -f inet | awk "\$1 == \"default\" { print \$NF; exit }")
 	if [ "$_cur_gw" != "$_wan_gw" ] || { [ -n "$_wan_if" ] && [ "$_cur_if" != "$_wan_if" ]; }; then
 		route delete default >/dev/null 2>&1
 		if [ -n "$_wan_if" ]; then
@@ -49,11 +56,5 @@ connect|reconnect|attempt-reconnect|disconnect)
 	restore_wan_default
 	;;
 esac
-
-# On disconnect, destroy our tunnel interface so a later restart can rename a
-# fresh tunN back to $IFACE without hitting "File exists".
-if [ "$reason" = "disconnect" ] && [ -n "$IFACE" ]; then
-	ifconfig "$IFACE" destroy 2>/dev/null
-fi
 
 exit $rc
