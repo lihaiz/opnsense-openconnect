@@ -299,8 +299,7 @@ def load_instances():
 
 def render_conf(inst):
     lines = ['user=%s' % inst['user']] if inst['user'] else []
-    lines += ['quiet', 'syslog', 'no-dtls',
-              'non-inter', 'passwd-on-stdin']
+    lines += ['no-dtls', 'non-inter', 'passwd-on-stdin']
     if inst['servercert']:
         lines.append('servercert=%s:%s' % (inst['hash'], inst['servercert']))
     # AnyConnect servers that offer a group selection need an explicit answer
