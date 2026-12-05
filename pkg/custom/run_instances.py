@@ -491,6 +491,12 @@ def sync_service_pidfile(instances):
 def stop_instance(inst):
     pf = pidfile(inst)
     pid = running(inst)
+    # Tell the supervised runner not to reconnect before we kill anything.
+    try:
+        with open('/var/run/openconnect.%s.stop' % inst['iface'], 'w') as f:
+            f.write('1\n')
+    except OSError:
+        pass
     # daemon(8) -r would respawn the child, so kill the supervisor first.
     # The pidfile holds the child pid; the daemon master is its parent.
     if pid:
