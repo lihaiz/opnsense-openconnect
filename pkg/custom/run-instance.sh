@@ -38,16 +38,49 @@ tunnel_healthy()
 
 attempt=0
 while :; do
-    rm -f "$STOPFLAG" 2>/dev/null
+    # The manager owns this flag. Never delete it here: doing so races a
+    # concurrent stop and allows a new client to start after the stop began.
+    if [ -e "$STOPFLAG" ]; then
+        exit 0
+    fi
 
     /usr/local/sbin/openconnect \
         --script=/usr/local/opnsense/scripts/OPNsense/Openconnect/vpnc-instance.sh \
         --config="${CONF}" "https://${SERVER}" < "${SECRET}" &
     OCPID=$!
+
+    # The supervisor restarts the client on its own, without going through
+    # the manager.  Source NAT is derived from the routes the server pushes,
+    # so it has to be reconciled for every new session: without this the
+    # tunnel is up while the remote LAN stays unreachable until somebody runs
+    # a manager action by hand.
+    (
+        _wait=0
+        while [ "$_wait" -lt 90 ]; do
+            if [ -e "$STOPFLAG" ]; then
+                exit 0
+            fi
+            if tunnel_healthy; then
+                break
+            fi
+            sleep 5
+            _wait=$((_wait + 5))
+        done
+        if [ ! -e "$STOPFLAG" ] && tunnel_healthy; then
+            /usr/local/bin/python3 \
+                /usr/local/opnsense/scripts/OPNsense/Openconnect/run_instances.py nat \
+                >/dev/null 2>&1
+        fi
+    ) &
     # Keep the manager-facing pidfile current: status/Services widget and
     # stop_instance() both read this file, and after a respawn the child
     # pid changes while the daemon wrapper pid stays the same.
-    echo "$OCPID" > "/var/run/openconnect.${IFACE}.pid"
+    printf '%s\n' "$OCPID" > "/var/run/openconnect.${IFACE}.client.pid.tmp"
+    mv -f "/var/run/openconnect.${IFACE}.client.pid.tmp" \
+        "/var/run/openconnect.${IFACE}.client.pid"
+    printf '%s\n' "$OCPID" > "/var/run/openconnect.${IFACE}.pid.tmp"
+    mv -f "/var/run/openconnect.${IFACE}.pid.tmp" \
+        "/var/run/openconnect.${IFACE}.pid"
 
     # Watch the child: exit on stop flag, hang (no tunnel) or death.
     # grace: give openconnect time to establish the session (incl. the
@@ -61,7 +94,6 @@ while :; do
         if [ -e "$STOPFLAG" ]; then
             kill -TERM "$OCPID" 2>/dev/null
             wait "$OCPID" 2>/dev/null
-            rm -f "$STOPFLAG" 2>/dev/null
             exit 0
         fi
         if [ "$grace" -le 0 ]; then
@@ -69,8 +101,6 @@ while :; do
                 logger -t openconnect -p user.err \
                     "instance ${IFACE}: tunnel unhealthy while process alive; killing pid ${OCPID}"
                 kill -9 "$OCPID" 2>/dev/null
-                # also reap any stuck vpnc-script child holding the device
-                pkill -KILL -P "$OCPID" 2>/dev/null
                 wait "$OCPID" 2>/dev/null
                 break
             }
@@ -82,8 +112,11 @@ while :; do
 
     # If openconnect exited without disconnecting cleanly (crash), the tunnel
     # interface may still exist and would break the next tunN -> IFACE rename.
-    # Safe here: openconnect is gone, so no fd blocks ifconfig destroy.
-    ifconfig "$IFACE" destroy >/dev/null 2>&1
+    # Bound the destroy: a duplicate client can still own the tun fd, in which
+    # case ifconfig waits forever in the kernel.
+    /usr/bin/timeout 5 /sbin/ifconfig "$IFACE" destroy >/dev/null 2>&1 || \
+        logger -t openconnect -p user.err \
+            "instance ${IFACE}: tunnel interface is still owned by another process"
 
     attempt=$((attempt + 1))
     # 10s, 20s, 30s... capped at 60s
@@ -92,4 +125,7 @@ while :; do
     logger -t openconnect -p user.notice \
         "instance ${IFACE}: openconnect ended; reconnect in ${delay}s"
     sleep "$delay"
+    if [ -e "$STOPFLAG" ]; then
+        exit 0
+    fi
 done

@@ -5,4 +5,8 @@ __pycache__/
 *.bak*
 *.tar.gz
 *.swp
-.DS_Store*.tar.sh
+.DS_Store
+*.tar.sh
+# Release installers are tracked, matching the v1.1.0 - v1.2.4 history; only
+# local scratch builds stay ignored.
+dist/opnsense-openconnect.tar.sh

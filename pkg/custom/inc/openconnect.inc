@@ -20,6 +20,17 @@
  */
 
 /**
+ * True when the operator explicitly exposed the virtual interface to the
+ * gateway model (Interfaces -> [tunnel] -> "Use as gateway interface").
+ */
+function openconnect_gateway_interface($iface)
+{
+    $configObj = \OPNsense\Core\Config::getInstance()->object();
+    $ifcfg = $configObj->interfaces->{$iface} ?? null;
+    return $ifcfg !== null && !empty($ifcfg->gateway_interface);
+}
+
+/**
  * Return the list of configured instances (associative arrays).
  */
 function openconnect_instances()
@@ -41,6 +52,7 @@ function openconnect_instances()
             'enabled' => $enabled,
             'iface' => $iface,
             'name' => trim((string)$instance->name) ?: $iface,
+            'gateway_interface' => openconnect_gateway_interface($iface),
         );
         $idx++;
     }
@@ -90,7 +102,11 @@ function openconnect_interfaces()
         $oic['if'] = $if;
         $oic['descr'] = 'OpenConnect ' . $inst['name'];
         $oic['type'] = 'group';
-        $oic['virtual'] = true;
+        /* Expose this instance to OPNsense policy routing only when enabled.
+         * Virtual interfaces are not considered by the gateways model. */
+        $policy_gateway = !empty($inst['gateway_interface']);
+        $oic['virtual'] = $policy_gateway ? 0 : true;
+        $oic['gateway_interface'] = $policy_gateway ? '1' : '0';
         $oic['networks'] = array();
         $interfaces[$if] = $oic;
     }

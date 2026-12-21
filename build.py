@@ -10,6 +10,20 @@ ROOT = Path(__file__).resolve().parent
 PKG = ROOT / "pkg"
 
 
+def is_release_file(path: Path) -> bool:
+    """Exclude editor/backup/cache files from executable release archives."""
+    if path.name == "__pycache__" or path.suffix in {".pyc", ".pyo"}:
+        return False
+    return ".bak" not in path.name
+
+
+def installer_path(output: Path) -> Path:
+    """Return the conventional self-contained installer name."""
+    if output.name.endswith(".tar.gz"):
+        return output.with_name(output.name[:-7] + "-install.sh")
+    return output.with_suffix(".sh")
+
+
 def build(output: Path, one_file: bool) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(output, "w:gz") as tar:
@@ -19,7 +33,8 @@ def build(output: Path, one_file: bool) -> Path:
         # Python sees `/usr/local/bin/python3\r`). Canonicalize text in the
         # archive so packaging is independent of the builder's OS and
         # working-tree line endings.
-        paths = [PKG, *sorted(PKG.rglob("*")), ROOT / "README.md"]
+        paths = [PKG, *sorted(path for path in PKG.rglob("*")
+                              if is_release_file(path)), ROOT / "README.md"]
         for path in paths:
             if path == PKG or PKG in path.parents:
                 arcname = Path("pkg") / path.relative_to(PKG)
@@ -38,7 +53,7 @@ def build(output: Path, one_file: bool) -> Path:
     if not one_file:
         return output
 
-    installer = output.with_suffix(".sh")
+    installer = installer_path(output)
     payload = base64.b64encode(output.read_bytes()).decode("ascii")
     lines = "\n".join(payload[i:i + 76] for i in range(0, len(payload), 76))
     installer.write_text(
@@ -67,7 +82,7 @@ def main() -> None:
     if build(args.output, args.one_file):
         print(f"built: {args.output}")
         if args.one_file:
-            print(f"built: {args.output.with_suffix('.sh')}")
+            print(f"built: {installer_path(args.output)}")
 
 
 if __name__ == "__main__":

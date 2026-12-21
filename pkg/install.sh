@@ -17,6 +17,24 @@ pkg install -y os-openconnect openconnect vpnc-scripts >/dev/null 2>&1 || \
 
 echo "== 1/5 copy custom scripts + UniSpoke backend =="
 mkdir -p "$SCRIPTDIR"
+# /etc/rc runs every executable rc.d script that carries a "# PROVIDE:" line.
+# rc.subr only skips the exact suffixes *.bak and *.orig, so timestamped or
+# numbered backups such as opnsense-openconnect.bak-20261113130523 and
+# opnsense-openconnect.bak2 boot a second, independent set of clients on every
+# reboot.  Those duplicates fight over the tunnel, the default route and the
+# NAT rules.  Isolate them instead of deleting the operator's files.
+DISABLED_RCD=/usr/local/etc/rc.d.disabled-openconnect-backups
+for stale in /usr/local/etc/rc.d/opnsense-openconnect*; do
+    [ -e "$stale" ] || continue
+    [ "$stale" = /usr/local/etc/rc.d/opnsense-openconnect ] && continue
+    case "$stale" in
+        *.bak|*.bak[0-9]*|*.bak-*|*.bak_*|*.old|*.orig|*.save|*.tmp|*~)
+            mkdir -p "$DISABLED_RCD"
+            mv "$stale" "$DISABLED_RCD/$(basename "$stale").$(date +%Y%m%d%H%M%S)"
+            echo "moved stale rc.d script: $(basename "$stale")"
+            ;;
+    esac
+done
 install -m 0755 "$CUST/run_instances.py" "$SCRIPTDIR/run_instances.py"
 install -m 0755 "$CUST/run-instance.sh"  "$SCRIPTDIR/run-instance.sh"
 install -m 0755 "$CUST/run-unispoke.sh"  "$SCRIPTDIR/run-unispoke.sh"

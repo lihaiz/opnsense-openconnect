@@ -20,6 +20,20 @@ and dynamic Source NAT based on the routes each VPN server actually pushes.
   subnet in the source tree.
 - Dashboard Services status understands multi-instance operation: the service
   is running when at least one configured instance is online.
+- Reconciles duplicate, orphaned and stale sessions after reboot or an
+  interrupted restart by verifying exact process identities, not PID files.
+- Preserves user-created firewall/NAT rules; only rules carrying this
+  plugin's UUID or description are managed.
+- Quarantines duplicate `rc.d` copies left behind by manual debugging. FreeBSD
+  boots every executable script in `/usr/local/etc/rc.d` that has a
+  `# PROVIDE:` line, and `rc.subr` skips only the exact suffixes `.bak` and
+  `.orig`. Timestamped backups such as `opnsense-openconnect.bak-2026...` and
+  `opnsense-openconnect.bak2` therefore started a second set of clients on
+  every reboot, fighting over the tunnel, the default route and the NAT rules.
+  Such files are moved to `/usr/local/etc/rc.d.disabled-openconnect-backups`,
+  never deleted.
+- Refreshes Source NAT after every supervised reconnect, so a session that
+  re-establishes on its own does not leave the remote LAN unreachable.
 
 ### UniSpoke backend (Huawei SecoClient / SVN)
 
@@ -43,14 +57,14 @@ field); for UniSpoke this maps to `-insecure` and is required, not optional.
 On the OPNsense target, as root:
 
 ```sh
-fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.3/opnsense-openconnect-v1.2.3-install.sh
+fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.5/opnsense-openconnect-v1.2.5-install.sh
 sh /tmp/opnsense-openconnect-install.sh
 ```
 
 or with `curl`:
 
 ```sh
-curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.3/opnsense-openconnect-v1.2.3-install.sh
+curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.5/opnsense-openconnect-v1.2.5-install.sh
 sh /tmp/opnsense-openconnect-install.sh
 ```
 
@@ -64,7 +78,7 @@ else.
 
 ```sh
 sha256 /tmp/opnsense-openconnect-install.sh
-# 6B49C1D0587DB99981B9C08064EBC57698C22EF4403654CB293040095D1592F1
+# Compare with the checksum published on the v1.2.5 GitHub release.
 ```
 
 ### Build from source (alternative)
@@ -73,7 +87,7 @@ sha256 /tmp/opnsense-openconnect-install.sh
 git clone https://github.com/lihaiz/opnsense-openconnect.git
 cd opnsense-openconnect
 python3 build.py --one-file
-sh dist/opnsense-openconnect.tar.sh
+sh dist/opnsense-openconnect-install.sh
 ```
 
 or copy the `pkg/` directory to the target and run `sh pkg/install.sh`.
@@ -123,6 +137,16 @@ pfctl -sn | grep 'nat on ocvpn'
   目的=推送网段，接口=对应隧道接口）。**不写死任何远端网段**，换任意实例/服务端都会自动生效。
 - run_instances.py 内置 cleanup_legacy()：开机/每次启停都会清掉官方单实例遗留
   (run.sh 守护、tun30000/ocvpn0 空壳接口、旧 openconnect.pid/log)。
+- **重复 rc.d 脚本会被隔离**：FreeBSD 开机时 `/etc/rc` 会执行
+  `/usr/local/etc/rc.d` 下**每个**带 `# PROVIDE:` 且可执行的脚本，而 rc.subr 只跳过
+  精确后缀 `.bak` / `.orig`。调试时手工留下的
+  `opnsense-openconnect.bak-2026...`、`opnsense-openconnect.bak2` 这类副本因此每次
+  重启都会再起一套客户端，互相抢隧道接口、默认路由和 NAT 规则 —— 这正是
+  “重启后 VPN 连上但访问不到远端”的根因。安装器和每次管理动作都会把这类文件移到
+  `/usr/local/etc/rc.d.disabled-openconnect-backups`，**只移动、不删除**。
+- **自动重连后会重新刷新 Source NAT**：runner 自行重连成功后会调用
+  `run_instances.py nat` 重新按当前推送路由生成 NAT，避免隧道恢复后远端网段
+  仍不可达、必须手动点一次按钮才通。
 - 主页 Services 状态支持多实例：只要任一实例在线就显示 running；状态来自
   `/var/run/openconnect.pid` 聚合 PID 文件，全部停止时该文件自动删除。
 
@@ -163,14 +187,14 @@ pfctl -sn | grep 'nat on ocvpn'
 fetch（FreeBSD 原生）：
 
 ```sh
-fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.3/opnsense-openconnect-v1.2.3-install.sh
+fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.5/opnsense-openconnect-v1.2.5-install.sh
 sh /tmp/opnsense-openconnect-install.sh
 ```
 
 或 curl：
 
 ```sh
-curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.3/opnsense-openconnect-v1.2.3-install.sh
+curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.5/opnsense-openconnect-v1.2.5-install.sh
 sh /tmp/opnsense-openconnect-install.sh
 ```
 
@@ -178,7 +202,7 @@ sh /tmp/opnsense-openconnect-install.sh
 
 ```sh
 sha256 /tmp/opnsense-openconnect-install.sh
-# 6B49C1D0587DB99981B9C08064EBC57698C22EF4403654CB293040095D1592F1
+# 与 v1.2.5 GitHub Release 页面公布的校验值比较。
 ```
 
 ### 从源码安装（备选）
@@ -187,7 +211,7 @@ sha256 /tmp/opnsense-openconnect-install.sh
 git clone https://github.com/lihaiz/opnsense-openconnect.git
 cd opnsense-openconnect
 python3 build.py --one-file
-sh dist/opnsense-openconnect.tar.sh
+sh dist/opnsense-openconnect-install.sh
 ```
 
 或把 `pkg/` 目录拷到目标机后执行：`sh pkg/install.sh`。

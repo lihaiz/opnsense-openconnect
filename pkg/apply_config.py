@@ -7,11 +7,17 @@ and edited in the GUI (Services -> OpenConnect), and the runtime manager
 (run_instances.py) derives Source NAT automatically from the routes each VPN
 server actually pushes. The LAN source subnet is auto-detected too.
 """
-import sys, os, time, shutil
+import fcntl
+import io
+import os
+import shutil
+import sys
+import time
 import xml.etree.ElementTree as ET
 
 CONFIG = '/conf/config.xml'
 MODEL = '/usr/local/opnsense/mvc/app/models/OPNsense/Openconnect/General.xml'
+PLUGIN_VERSION = '1.2.5'
 
 # Extra protocol backends not present in the stock os-openconnect model.
 # UniSpoke (Huawei SecoClient/SVN, Legacy + V1) is added as 'secoclient'.
@@ -27,6 +33,34 @@ def find_or_create(parent, tag):
     if node is None:
         node = ET.SubElement(parent, tag)
     return node
+
+
+def parse_locked(handle, description):
+    original = handle.read()
+    if not original or not original.strip():
+        raise RuntimeError('%s is empty; refusing to overwrite it' % description)
+    return original, ET.fromstring(original)
+
+
+def write_locked(handle, original, root):
+    """Serialize completely before replacing the locked file contents."""
+    payload = io.BytesIO()
+    ET.ElementTree(root).write(payload, encoding='utf-8',
+                               xml_declaration=True)
+    data = payload.getvalue()
+    try:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    except Exception:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(original)
+        handle.flush()
+        os.fsync(handle.fileno())
+        raise
 
 # Extra per-instance OptionFields for the secoclient backend (UniSpoke).
 # UniSpoke auto-detects both, so these default to 'auto'; they exist only to
@@ -57,42 +91,44 @@ def patch_model():
     """
     if not os.path.exists(MODEL):
         return False
-    tree = ET.parse(MODEL)
-    root = tree.getroot()
-    changed = False
+    with open(MODEL, 'r+b') as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        original, root = parse_locked(handle, 'OpenConnect model')
+        changed = False
 
     # 1) protocol dropdown: drop the stock Huawei UniVPN (experimental) option
     #    (it only speaks the Huawei V1 dialect and is replaced by UniSpoke), and
     #    add the secoclient backend.
-    for opt in root.iter('protocol'):
-        ov = opt.find('OptionValues')
-        if ov is None:
-            continue
-        for e in list(ov):
-            if (e.tag or '') == 'univpn':
-                ov.remove(e)
-                changed = True
-        existing = set((e.tag or '') for e in ov)
-        for value, label in EXTRA_PROTOCOLS:
-            if value not in existing:
-                el = ET.SubElement(ov, value)
-                el.text = label
-                changed = True
+        for opt in root.iter('protocol'):
+            ov = opt.find('OptionValues')
+            if ov is None:
+                continue
+            for e in list(ov):
+                if (e.tag or '') == 'univpn':
+                    ov.remove(e)
+                    changed = True
+            existing = set((e.tag or '') for e in ov)
+            for value, label in EXTRA_PROTOCOLS:
+                if value not in existing:
+                    el = ET.SubElement(ov, value)
+                    el.text = label
+                    changed = True
 
-    # 2) instance-level mode/transport OptionFields for UniSpoke
-    inst = None
-    for e in root.iter('instance'):
-        inst = e
-        break
-    if inst is not None:
-        existing = set(e.tag for e in inst)
-        for name, label, choices in SECOCLIENT_FIELDS:
-            if name not in existing:
-                inst.append(_option_field(name, label, choices))
-                changed = True
+        # 2) instance-level mode/transport OptionFields for UniSpoke
+        inst = None
+        for e in root.iter('instance'):
+            inst = e
+            break
+        if inst is not None:
+            existing = set(e.tag for e in inst)
+            for name, label, choices in SECOCLIENT_FIELDS:
+                if name not in existing:
+                    inst.append(_option_field(name, label, choices))
+                    changed = True
 
-    if changed:
-        tree.write(MODEL, encoding='utf-8', xml_declaration=True)
+        if changed:
+            write_locked(handle, original, root)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     return changed
 
 
@@ -101,29 +137,22 @@ def main():
     shutil.copy2(CONFIG, CONFIG + '.bak-pkg-' + ts)
     print('backed up config.xml ->', CONFIG + '.bak-pkg-' + ts)
 
-    tree = ET.parse(CONFIG)
-    root = tree.getroot()
+    # Config::lock() uses flock on config.xml itself. Keep the inode and hold
+    # the same lock for the complete read/modify/write transaction.
+    with open(CONFIG, 'r+b') as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        original, root = parse_locked(handle, 'config.xml')
 
-    # Ensure the plugin config tree exists (empty; GUI manages instances).
-    opnsense = find_or_create(root, 'OPNsense')
-    oc = find_or_create(opnsense, 'openconnect')
-    find_or_create(oc, 'instances')
-    oc.set('version', '1.2.3')
+        # Ensure the plugin config tree exists (empty; GUI manages instances).
+        opnsense = find_or_create(root, 'OPNsense')
+        oc = find_or_create(opnsense, 'openconnect')
+        find_or_create(oc, 'instances')
+        oc.set('version', PLUGIN_VERSION)
 
-    # Remove any legacy outbound NAT rules bound to our tunnel interfaces so
-    # they can never trigger the Migration assistant. Runtime Source NAT is
-    # managed dynamically by run_instances.py (snatrules), not here.
-    nat = root.find('nat')
-    if nat is not None:
-        outbound = nat.find('outbound')
-        if outbound is not None:
-            for old in list(outbound.findall('rule')):
-                it = old.find('interface')
-                iface = (it.text or '').strip() if it is not None else ''
-                if iface.startswith('ocvpn'):
-                    outbound.remove(old)
-
-    tree.write(CONFIG, encoding='utf-8', xml_declaration=True)
+        # Runtime Source NAT is managed dynamically by run_instances.py. Do
+        # not remove user-owned legacy rules merely because they use ocvpn*.
+        write_locked(handle, original, root)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     print('config.xml prepared. Add instances in the GUI; LAN net is auto-detected.')
 
     if patch_model():

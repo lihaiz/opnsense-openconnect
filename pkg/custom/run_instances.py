@@ -1,328 +1,249 @@
 #!/usr/local/bin/python3
 """Multi-instance OpenConnect manager for OPNsense.
 
-Enumerates the enabled instances from config.xml and manages one openconnect
-client per instance: its own conf/secret, tunnel device, ocvpn group member,
-pidfile, log and saved WAN default route.  Each instance keeps the physical
-WAN default route intact (see vpnc-instance.sh).
+Every configured instance owns one supervised client. Process identity is
+verified from the live process table instead of trusting a reusable PID file.
+This makes duplicate sessions, stale PID files and interrupted restarts
+recoverable without broad ``pkill`` patterns.
 
 Usage: run_instances.py (start|stop|restart|sync|status)
-
-All mutating actions run under a global flock so concurrent configd
-actions and manual CLI calls cannot interleave mid-reconciliation.
 """
+import fcntl
+import glob
+import io
+import ipaddress
 import os
 import re
-import glob
+import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
-import fcntl
 
 CONFDIR = '/usr/local/etc/openconnect'
+RUNDIR = '/var/run'
+RCDIR = '/usr/local/etc/rc.d'
+RCDIR_DISABLED = '/usr/local/etc/rc.d.disabled-openconnect-backups'
+RC_SCRIPT = os.path.join(RCDIR, 'opnsense-openconnect')
 RUNNER = '/usr/local/opnsense/scripts/OPNsense/Openconnect/run-instance.sh'
 VPNC = '/usr/local/opnsense/scripts/OPNsense/Openconnect/vpnc-instance.sh'
 BIN = '/usr/local/sbin/openconnect'
 UNISPOKE_BIN = '/usr/local/sbin/unispoke'
 UNISPOKE_RUNNER = '/usr/local/opnsense/scripts/OPNsense/Openconnect/run-unispoke.sh'
-TUN_BASE = 30000
 CONFIG_XML = '/conf/config.xml'
-def _lan_net():
-    '''Derive the LAN source subnet for Source NAT from config.xml.
-    Looks for the <lan> interface (and any other physical, non-tunnel
-    IPv4 interface) and returns the first CIDR it finds. Returns None when
-    no local network can be detected; NAT reconciliation is then skipped.
-    '''
-    nets = []
-    if os.path.exists(CONFIG_XML):
+SERVICE_PIDFILE = '/var/run/openconnect.pid'
+MANAGER_LOCK = '/var/run/openconnect-manager.lock'
+DAEMON = '/usr/sbin/daemon'
+
+IFACE_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,14}$')
+SAFE_VALUE_RE = re.compile(r'^[^\x00-\x1f\x7f]*$')
+PASSWORD_RE = re.compile(r'^[^\x00\r\n]*$')
+SERVER_RE = re.compile(r'^\[[0-9A-Fa-f:.]{2,45}\](?::[0-9]{1,5})?$|'
+                       r'^[A-Za-z0-9._-]{1,253}(?::[0-9]{1,5})?$')
+HASHES = {'sha1', 'sha256', 'sha384', 'sha512'}
+PROTOCOLS = {'anyconnect', 'nc', 'pulse', 'gp', 'f5', 'fortinet', 'array',
+             'secoclient'}
+
+
+class ConfigError(ValueError):
+    """Raised when an instance cannot be rendered or started safely."""
+
+
+def run(argv, check=False, capture=True):
+    """Run a command without a shell and return CompletedProcess."""
+    return subprocess.run(
+        argv, check=check,
+        stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+        stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
+        text=True)
+
+
+def quarantine_duplicate_rc_scripts():
+    """Move every executable rc.d copy of this plugin out of the boot path.
+
+    /etc/rc runs every executable script in ``local_startup`` that carries a
+    ``# PROVIDE:`` line, and rc.subr only skips the exact suffixes ``.bak``
+    and ``.orig``.  Timestamped or numbered backups such as
+    ``opnsense-openconnect.bak-20261113130523`` and ``opnsense-openconnect.bak2``
+    therefore boot a second, independent set of clients on every reboot.  The
+    duplicates fight over the tunnel device, the default route and the NAT
+    rules, which is exactly what breaks remote LAN access after a reboot.
+
+    The files are preserved, never deleted: an operator's backups stay
+    available in ``rc.d.disabled-openconnect-backups``.
+    """
+    moved = []
+    if not os.path.isdir(RCDIR):
+        return moved
+    for name in sorted(os.listdir(RCDIR)):
+        if not name.startswith('opnsense-openconnect') or name == 'opnsense-openconnect':
+            continue
+        path = os.path.join(RCDIR, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        if not os.access(path, os.X_OK):
+            continue
         try:
-            root = ET.parse(CONFIG_XML).getroot()
-            iface_el = root.find('interfaces')
-            if iface_el is not None:
-                for node in iface_el:
-                    ip = node.find('ipaddr')
-                    sn = node.find('subnet')
-                    if ip is None or sn is None:
-                        continue
-                    ip = (ip.text or '').strip()
-                    sn = (sn.text or '').strip()
-                    if not ip or not sn or not sn.isdigit():
-                        continue
-                    typ = node.find('type')
-                    typ = (typ.text or '').strip() if typ is not None else ''
-                    ifname = node.tag
-                    if typ in ('none', 'group') or ifname == 'lo0':
-                        continue
-                    try:
-                        nets.append((ifname, ip, int(sn)))
-                    except ValueError:
-                        continue
-        except Exception:
-            pass
-
-    def _cidr(ip, sn):
-        import ipaddress
+            with open(path, 'rb') as handle:
+                if b'# PROVIDE:' not in handle.read(4096):
+                    continue
+        except OSError:
+            continue
+        os.makedirs(RCDIR_DISABLED, exist_ok=True)
+        target = os.path.join(RCDIR_DISABLED, '%s.%d' % (name, int(time.time())))
         try:
-            return str(ipaddress.ip_network('%s/%d' % (ip, sn), strict=False))
-        except Exception:
-            return None
-
-    for ifname, ip, sn in nets:
-        if ifname == 'lan':
-            c = _cidr(ip, sn)
-            if c:
-                return c
-    for ifname, ip, sn in nets:
-        c = _cidr(ip, sn)
-        if c:
-            return c
-    return None
+            os.rename(path, target)
+        except OSError:
+            continue
+        moved.append(name)
+    return moved
 
 
-
-
-
-def _routed_nets(iface):
-    '''Return the remote subnets currently routed through <iface>, parsed from
-    the live IPv4 routing table.  These are the split-tunnel routes the VPN
-    server pushed and vpnc-script installed on connect.'''
-    nets = set()
+def atomic_write(path, content, mode=None):
+    """Atomically replace *path* with text content."""
+    directory = os.path.dirname(path) or '.'
+    fd, temporary = tempfile.mkstemp(prefix='.%s.' % os.path.basename(path),
+                                     dir=directory)
     try:
-        out = subprocess.run('netstat -rn -f inet', shell=True,
-                             capture_output=True, text=True).stdout
-    except OSError:
-        return nets
-    for line in out.splitlines():
-        parts = line.split()
-        # destination  gateway  flags  netif
-        if len(parts) >= 4 and parts[-1] == iface and '/' in parts[0]:
-            nets.add(parts[0])
-    return nets
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except Exception:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        raise
 
 
-def nat_desc(iface):
-    # Keep the description unique per tunnel interface: sync_nat() uses
-    # it as a fallback match key, so a shared constant across instances
-    # could bind a rule to the wrong tunnel.
-    return 'LAN to remote via OpenConnect tunnel %s MASQ' % iface
+class ConfigLock:
+    """Use the same exclusive lock as OPNsense's Config::lock()."""
 
-
-class _Lock:
-    """Global flock guarding all mutating manager actions (start/stop/
-    restart/sync).  Prevents configd-driven sync from interleaving with a
-    manual restart, which could double-start or orphan an instance."""
-    PATH = '/var/run/openconnect-manager.lock'
-
-    def __init__(self):
-        self._fh = None
+    def __init__(self, path=None):
+        self.path = path or CONFIG_XML
+        self.handle = None
 
     def __enter__(self):
-        self._fh = open(self.PATH, 'w')
-        fcntl.flock(self._fh, fcntl.LOCK_EX)
+        self.handle = open(self.path, 'r+b')
+        fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
+        return self.handle
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+        self.handle.close()
+        self.handle = None
+
+
+class ManagerLock:
+    """Serialize all mutating manager actions."""
+
+    def __enter__(self):
+        self.handle = open(MANAGER_LOCK, 'w')
+        fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
         return self
 
     def __exit__(self, *exc):
-        fcntl.flock(self._fh, fcntl.LOCK_UN)
-        self._fh.close()
-        self._fh = None
+        fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+        self.handle.close()
+        self.handle = None
 
-def _mutate_lock():
-    return _Lock()
-
-def wait_for_routes(targets, timeout=25):
-    '''Poll the routing table until every tunnel in <targets> either has at
-    least one pushed route or <timeout> seconds elapse.  Returns the number
-    of targets still without routes after the wait, so callers can log or
-    react per-instance.  Targets are checked independently: one slow or
-    broken instance never extends the wait for the others beyond <timeout>,
-    and healthy ones short-circuit as soon as their routes appear.'''
-    deadline = time.time() + timeout
-    pending = set(targets)
-    while pending and time.time() < deadline:
-        done = set(i for i in pending if _routed_nets(i))
-        pending -= done
-        if pending:
-            time.sleep(2)
-    return pending
-
-
-def sync_nat(instances):
-    """Reconcile the Source NAT rule for each OpenConnect instance with its
-    enabled state.  Returns True if config.xml was modified.
-
-    Only the new Source NAT schema (OPNsense.Firewall.Filter.snatrules) is
-    touched; legacy <nat><outbound><rule> entries for our interfaces are
-    removed so they can never trigger the Migration assistant again.
-    """
-    if not os.path.exists(CONFIG_XML):
-        return False
-    root = ET.parse(CONFIG_XML).getroot()
-    changed = False
-
-    def ensure(parent, tag):
-        node = parent.find(tag)
-        if node is None:
-            node = ET.SubElement(parent, tag)
-        return node
-
-    def set_text(node, tag, value):
-        c = node.find(tag)
-        if c is None:
-            c = ET.SubElement(node, tag)
-        if (c.text or '') != value:
-            c.text = value
-            return True
-        return False
-
-    # remove legacy outbound rules bound to any of our tunnel interfaces
-    nat = root.find('nat')
-    if nat is not None:
-        outbound = nat.find('outbound')
-        if outbound is not None:
-            ifaces = set(inst['iface'] for inst in instances)
-            for old in list(outbound.findall('rule')):
-                it = old.find('interface')
-                iface = (it.text or '').strip() if it is not None else ''
-                if iface in ifaces:
-                    outbound.remove(old)
-                    changed = True
-
-    fw = ensure(ensure(ensure(root, 'OPNsense'), 'Firewall'), 'Filter')
-    snat = ensure(fw, 'snatrules')
-
-    routed = {}
-    for inst in instances:
-        if not inst['enabled'] or not inst['server'] or not inst['user']:
-            continue
-        nets = _routed_nets(inst['iface'])
-        if nets:
-            routed[inst['iface']] = nets
-    lan_net = _lan_net()
-
-    # Without a detectable local source network there is no safe source-net
-    # to use; skip creating rules, while cleanup below still removes stale ones.
-    if lan_net is None:
-        routed = {}
-
-    desired = set(routed)
-    for iface in sorted(routed):
-        # find existing rule by interface, else by our description
-        rule = None
-        for r in snat.findall('rule'):
-            it = r.find('interface')
-            riface = (it.text or '').strip() if it is not None else ''
-            if riface == iface:
-                rule = r
-                break
-        if rule is None:
-            for r in snat.findall('rule'):
-                d = r.find('description')
-                if d is not None and (d.text or '') == nat_desc(iface):
-                    rule = r
-                    break
-        if rule is None:
-            rule = ET.SubElement(snat, 'rule')
-            rule.set('uuid', 'ocvpn-%s' % iface)
-            ET.SubElement(rule, 'enabled')
-            ET.SubElement(rule, 'nonat')
-            ET.SubElement(rule, 'nosync')
-            ET.SubElement(rule, 'sequence')
-            ET.SubElement(rule, 'interface')
-            ET.SubElement(rule, 'ipprotocol')
-            ET.SubElement(rule, 'protocol')
-            ET.SubElement(rule, 'source_net')
-            ET.SubElement(rule, 'source_not')
-            ET.SubElement(rule, 'source_port')
-            ET.SubElement(rule, 'destination_net')
-            ET.SubElement(rule, 'destination_not')
-            ET.SubElement(rule, 'destination_port')
-            ET.SubElement(rule, 'target')
-            ET.SubElement(rule, 'target_port')
-            ET.SubElement(rule, 'poolopts')
-            ET.SubElement(rule, 'poolopts_sourcehashkey')
-            ET.SubElement(rule, 'staticnatport')
-            ET.SubElement(rule, 'log')
-            ET.SubElement(rule, 'categories')
-            ET.SubElement(rule, 'tag')
-            ET.SubElement(rule, 'tagged')
-            ET.SubElement(rule, 'endpoint-independent')
-            ET.SubElement(rule, 'description')
-            ET.SubElement(rule, 'audit')
-            changed = True
-        if set_text(rule, 'enabled', '1'): changed = True
-        if set_text(rule, 'nonat', '0'): changed = True
-        if set_text(rule, 'nosync', '0'): changed = True
-        if set_text(rule, 'sequence', '1'): changed = True
-        if set_text(rule, 'interface', iface): changed = True
-        if set_text(rule, 'ipprotocol', 'inet'): changed = True
-        if set_text(rule, 'protocol', 'any'): changed = True
-        if set_text(rule, 'source_net', lan_net): changed = True
-        if set_text(rule, 'source_not', '0'): changed = True
-        if set_text(rule, 'destination_net', ','.join(sorted(routed[iface]))): changed = True
-        if set_text(rule, 'destination_not', '0'): changed = True
-        if set_text(rule, 'staticnatport', '0'): changed = True
-        if set_text(rule, 'log', '0'): changed = True
-        if set_text(rule, 'endpoint-independent', '0'): changed = True
-        if set_text(rule, 'description', nat_desc(iface)): changed = True
-
-    # remove any Source NAT rule bound to our tunnel interfaces that is no
-    # longer wanted (instance disabled, missing server/user, or deleted).
-    known = set(inst['iface'] for inst in instances)
-    for r in list(snat.findall('rule')):
-        it = r.find('interface')
-        iface = (it.text or '').strip() if it is not None else ''
-        if iface and iface not in desired and (iface in known or iface.startswith('ocvpn')):
-            snat.remove(r)
-            changed = True
-
-    if changed:
-        tree = ET.ElementTree(root)
-        tree.write(CONFIG_XML, encoding='utf-8', xml_declaration=True)
-    return changed
 
 def text(node, tag):
-    c = node.find(tag)
-    return (c.text or '').strip() if c is not None else ''
+    child = node.find(tag)
+    return (child.text or '').strip() if child is not None else ''
 
 
-def load_instances():
-    """Return list of dicts for every <instance> under OPNsense/openconnect."""
-    if not os.path.exists(CONFIG_XML):
+def _safe_value(name, value, required=False, max_length=1024):
+    if not isinstance(value, str) or not SAFE_VALUE_RE.fullmatch(value):
+        raise ConfigError('%s contains a control character or newline' % name)
+    if len(value) > max_length:
+        raise ConfigError('%s is longer than %d characters' % (name, max_length))
+    if required and not value:
+        raise ConfigError('%s is required' % name)
+    return value
+
+
+def validate_instance(inst):
+    """Reject unsafe and ambiguous instance configuration."""
+    iface = inst['iface']
+    if not IFACE_RE.fullmatch(iface):
+        raise ConfigError('invalid interface name %r' % iface)
+    _safe_value('server', inst['server'], max_length=260)
+    if inst['server'] and not SERVER_RE.fullmatch(inst['server']):
+        raise ConfigError('invalid VPN server %r' % inst['server'])
+    if ':' in inst['server'] and not inst['server'].startswith('['):
+        port = inst['server'].rsplit(':', 1)[1]
+        if not 1 <= int(port) <= 65535:
+            raise ConfigError('invalid VPN server port %r' % port)
+    for name in ('user', 'group', 'servercert', 'clientcertificate',
+                 'tokenmode', 'tokensecret', 'mode', 'transport'):
+        _safe_value(name, inst[name])
+    if not isinstance(inst['password'], str) or not PASSWORD_RE.fullmatch(inst['password']):
+        raise ConfigError('password contains a NUL or newline')
+    if len(inst['password']) > 4096:
+        raise ConfigError('password is longer than 4096 characters')
+    if inst['hash'] not in HASHES:
+        raise ConfigError('invalid certificate hash %r' % inst['hash'])
+    if inst['protocol'] not in PROTOCOLS:
+        raise ConfigError('invalid protocol %r' % inst['protocol'])
+    return inst
+
+
+def validate_iface(iface):
+    if not IFACE_RE.fullmatch(iface):
+        raise ConfigError('invalid interface name %r' % iface)
+    return iface
+
+
+def load_instances(path=CONFIG_XML, validate=True):
+    """Return validated instance dictionaries from config.xml."""
+    if not os.path.exists(path):
         return []
-    root = ET.parse(CONFIG_XML).getroot()
-    oc = root.find('OPNsense/openconnect/instances')
-    out = []
-    idx = 0
-    if oc is None:
-        return out
-    for inst in oc.findall('instance'):
-        iface = text(inst, 'interface')
-        if not iface:
-            iface = 'ocvpn%d' % (idx + 1)
-        tun = 'tun%d' % (TUN_BASE + idx)
-        out.append({
-            'uuid': inst.get('uuid') or ('%02d' % idx),
-            'enabled': text(inst, 'enabled') == '1',
-            'name': text(inst, 'name') or iface,
-            'server': text(inst, 'server'),
-            'user': text(inst, 'user'),
-            'password': text(inst, 'password'),
-            'servercert': text(inst, 'servercert'),
-            'hash': text(inst, 'hash') or 'sha256',
-            'group': text(inst, 'group'),
-            'clientcertificate': text(inst, 'clientcertificate'),
-            'tokenmode': text(inst, 'tokenmode'),
-            'tokensecret': text(inst, 'tokensecret'),
-            'allowinsecure': text(inst, 'allowinsecure') == '1',
-            'mode': text(inst, 'mode'),
-            'transport': text(inst, 'transport'),
-            'protocol': text(inst, 'protocol') or 'anyconnect',
+    root = ET.parse(path).getroot()
+    container = root.find('OPNsense/openconnect/instances')
+    if container is None:
+        return []
+    result = []
+    seen = set()
+    for idx, node in enumerate(container.findall('instance')):
+        iface = text(node, 'interface') or 'ocvpn%d' % (idx + 1)
+        inst = {
+            'uuid': node.get('uuid') or ('%02d' % idx),
+            'enabled': text(node, 'enabled') == '1',
+            'name': text(node, 'name') or iface,
+            'server': text(node, 'server'),
+            'user': text(node, 'user'),
+            'password': text(node, 'password'),
+            'servercert': text(node, 'servercert'),
+            'hash': text(node, 'hash') or 'sha256',
+            'group': text(node, 'group'),
+            'clientcertificate': text(node, 'clientcertificate'),
+            'tokenmode': text(node, 'tokenmode'),
+            'tokensecret': text(node, 'tokensecret'),
+            'allowinsecure': text(node, 'allowinsecure') == '1',
+            'mode': text(node, 'mode'),
+            'transport': text(node, 'transport'),
+            'protocol': text(node, 'protocol') or 'anyconnect',
             'iface': iface,
-            'tun': tun,
-        })
-        idx += 1
-    return out
+        }
+        validate_iface(iface)
+        if validate:
+            validate_instance(inst)
+        if validate and iface in seen:
+            raise ConfigError('duplicate interface name %r' % iface)
+        seen.add(iface)
+        result.append(inst)
+    return result
+
+
+def is_unispoke(inst):
+    return inst['protocol'] == 'secoclient'
 
 
 def render_conf(inst):
@@ -330,10 +251,6 @@ def render_conf(inst):
     lines += ['no-dtls', 'non-inter', 'passwd-on-stdin']
     if inst['servercert']:
         lines.append('servercert=%s:%s' % (inst['hash'], inst['servercert']))
-    # AnyConnect servers that offer a group selection need an explicit answer
-    # in non-interactive mode.  The upstream single-instance plugin's default
-    # was "all", so keep that behaviour unless the user configured a group.
-    # (Huawei gateways are handled by the UniSpoke backend, not openconnect.)
     lines.append('authgroup=%s' % (inst['group'] or 'all'))
     if inst['clientcertificate']:
         lines.append('certificate=%s/%s_cert.pem' % (CONFDIR, inst['iface']))
@@ -343,364 +260,722 @@ def render_conf(inst):
         lines.append('token-secret=%s' % inst['tokensecret'])
     if inst['allowinsecure']:
         lines.append('allow-insecure-crypto')
-    if inst['protocol']:
-        lines.append('protocol=%s' % inst['protocol'])
-        if inst['protocol'] == 'anyconnect':
-            lines.append('useragent=AnyConnect')
+    lines.append('protocol=%s' % inst['protocol'])
+    if inst['protocol'] == 'anyconnect':
+        lines.append('useragent=AnyConnect')
     return '\n'.join(lines) + '\n'
 
 
-
 def render_unispoke_conf(inst):
-    # UniSpoke is a standalone binary: only user plus optional mode/transport/
-    # insecure flags are meaningful.  The password is passed via a .secret file
-    # and UNISPOKE_PASSWORD env var, never on the command line.
     lines = ['user=%s' % inst['user']] if inst['user'] else []
-    if inst.get('mode'):
+    if inst['mode']:
         lines.append('mode=%s' % inst['mode'])
-    if inst.get('transport'):
+    if inst['transport']:
         lines.append('transport=%s' % inst['transport'])
     if inst['allowinsecure']:
         lines.append('insecure=1')
     return '\n'.join(lines) + '\n'
 
+
+def rendered_conf(inst):
+    return render_unispoke_conf(inst) if is_unispoke(inst) else render_conf(inst)
+
+
 def write_instance_files(inst):
     os.makedirs(CONFDIR, exist_ok=True)
-    conf = os.path.join(CONFDIR, '%s.conf' % inst['iface'])
-    secret = os.path.join(CONFDIR, '%s.secret' % inst['iface'])
-    server = os.path.join(CONFDIR, '%s.server' % inst['iface'])
-    with open(conf, 'w') as f:
-        f.write(render_unispoke_conf(inst) if is_unispoke(inst) else render_conf(inst))
-    with open(secret, 'w') as f:
-        f.write(inst['password'] + '\n')
-    with open(server, 'w') as f:
-        f.write(inst['server'] + '\n')
-    os.chmod(secret, 0o600)
-    os.chmod(server, 0o600)
-    return conf, secret, server
+    paths = [os.path.join(CONFDIR, '%s.%s' % (inst['iface'], suffix))
+             for suffix in ('conf', 'secret', 'server')]
+    atomic_write(paths[0], rendered_conf(inst), 0o600)
+    atomic_write(paths[1], inst['password'] + '\n', 0o600)
+    atomic_write(paths[2], inst['server'] + '\n', 0o600)
+    return tuple(paths)
 
 
-def sh(cmd):
-    return subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL)
+def state_path(inst, role):
+    return os.path.join(RUNDIR, 'openconnect.%s.%s.pid' % (inst['iface'], role))
+
+
+def stop_path(inst):
+    return os.path.join(RUNDIR, 'openconnect.%s.stop' % inst['iface'])
+
+
+def logfile(inst):
+    return os.path.join(RUNDIR, 'openconnect.%s.log' % inst['iface'])
+
+
+def legacy_pidfile(inst):
+    return os.path.join(RUNDIR, 'openconnect.%s.pid' % inst['iface'])
+
+
+def parse_process_table(output):
+    """Parse ``ps -axo pid=,ppid=,pgid=,sid=,command=`` output."""
+    rows = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) != 5:
+            continue
+        try:
+            rows.append({'pid': int(parts[0]), 'ppid': int(parts[1]),
+                         'pgid': int(parts[2]), 'sid': int(parts[3]),
+                         'command': parts[4]})
+        except ValueError:
+            continue
+    return rows
+
+
+def process_command():
+    """Return a ps argv whose command field is usable on this FreeBSD build."""
+    probe = run(['/bin/ps', '-axo', 'pid=,ppid=,pgid=,sid=,command=-ww'])
+    if parse_process_table(probe.stdout):
+        return ['/bin/ps', '-axo', 'pid=,ppid=,pgid=,sid=,command=-ww']
+    # Some OPNsense builds ignore the attached -ww and print only PIDs for
+    # keyword fields. The default wide format is portable across those builds.
+    return ['/bin/ps', '-axo', 'pid,ppid,pgid,sid,command', '-ww']
+
+
+def process_table():
+    result = run(process_command())
+    return parse_process_table(result.stdout)
+
+
+def _tokens(command):
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def _has_exact_argument(tokens, value):
+    return any(token == value or token.endswith('=' + value) for token in tokens)
+
+
+def classify_process(row, inst):
+    """Return supervisor, runner and/or client for one process row."""
+    command = row['command']
+    tokens = _tokens(command)
+    roles = set()
+    iface = inst['iface']
+    runner = UNISPOKE_RUNNER if is_unispoke(inst) else RUNNER
+    client = UNISPOKE_BIN if is_unispoke(inst) else BIN
+
+    if re.match(r'^daemon: openconnect-%s\[\d+\] \(daemon\)$' %
+                re.escape(iface), command):
+        roles.add('supervisor')
+    if _has_exact_argument(tokens, runner) and _has_exact_argument(tokens, iface):
+        roles.add('runner')
+    if any(token == client for token in tokens):
+        # Runtime paths are POSIX even when the pure-logic tests run on
+        # Windows, where os.path.join() would produce a backslash.
+        conf = '%s/%s.conf' % (CONFDIR, iface)
+        if is_unispoke(inst):
+            if any(tokens[index] == '-vpn-name' and
+                   index + 1 < len(tokens) and tokens[index + 1] == iface
+                   for index in range(len(tokens))):
+                roles.add('client')
+        elif _has_exact_argument(tokens, conf):
+            roles.add('client')
+    return roles
+
+
+def instance_processes(inst, rows=None):
+    """Return role -> PID sets, including legacy daemon parents."""
+    rows = process_table() if rows is None else rows
+    roles = {'supervisor': set(), 'runner': set(), 'client': set()}
+    by_pid = {row['pid']: row for row in rows}
+    for row in rows:
+        for role in classify_process(row, inst):
+            roles[role].add(row['pid'])
+
+    # Older daemon(8) invocations had no unique title. Associate such a
+    # wrapper only when it is the direct parent of this instance's runner or
+    # client; never match a daemon merely because it contains a common path.
+    for pid in set(roles['runner'] | roles['client']):
+        parent = by_pid.get(by_pid[pid]['ppid'])
+        if parent and parent['command'].startswith('daemon:'):
+            roles['supervisor'].add(parent['pid'])
+    return roles
+
+
+def descendants(roots, rows):
+    children = {}
+    for row in rows:
+        children.setdefault(row['ppid'], set()).add(row['pid'])
+    found = set(roots)
+    pending = list(roots)
+    while pending:
+        pid = pending.pop()
+        for child in children.get(pid, ()):
+            if child not in found:
+                found.add(child)
+                pending.append(child)
+    return found
+
+
+def process_snapshot(inst):
+    rows = process_table()
+    roles = instance_processes(inst, rows)
+    roots = set().union(*roles.values())
+    return roles, descendants(roots, rows)
+
+
+def instance_clean(inst, rows=None):
+    """True for exactly one complete process chain and no duplicates."""
+    roles = instance_processes(inst, rows)
+    expected = {'supervisor': 1, 'client': 1}
+    if not is_unispoke(inst):
+        expected['runner'] = 1
+    return all(len(roles[role]) == count for role, count in expected.items())
+
+
+def routed_nets(iface):
+    result = run(['/usr/bin/netstat', '-rn', '-f', 'inet'])
+    nets = set()
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[-1] == iface and '/' in parts[0]:
+            try:
+                nets.add(str(ipaddress.ip_network(parts[0], strict=False)))
+            except ValueError:
+                continue
+    return nets
+
+
+def interface_healthy(inst):
+    result = run(['/sbin/ifconfig', inst['iface']])
+    if result.returncode or 'inet ' not in result.stdout:
+        return False
+    return bool(routed_nets(inst['iface']))
+
+
+def instance_healthy(inst, rows=None):
+    return instance_clean(inst, rows) and interface_healthy(inst)
+
+
+def wait_for_routes(targets, timeout=25):
+    deadline = time.time() + timeout
+    pending = set(targets)
+    while pending and time.time() < deadline:
+        pending = {iface for iface in pending if not routed_nets(iface)}
+        if pending:
+            time.sleep(2)
+    return pending
+
+
+def lan_net(root):
+    """Return the preferred local IPv4 source network for Source NAT."""
+    candidates = []
+    interfaces = root.find('interfaces')
+    if interfaces is None:
+        return None
+    for node in interfaces:
+        address = text(node, 'ipaddr')
+        prefix = text(node, 'subnet')
+        kind = text(node, 'type')
+        if not address or not prefix.isdigit() or kind in ('none', 'group'):
+            continue
+        try:
+            network = str(ipaddress.ip_network('%s/%s' % (address, prefix),
+                                               strict=False))
+        except ValueError:
+            continue
+        candidates.append((node.tag, network))
+    for name, network in candidates:
+        if name == 'lan':
+            return network
+    return candidates[0][1] if candidates else None
+
+
+def nat_desc(iface):
+    return 'LAN to remote via OpenConnect tunnel %s MASQ' % iface
+
+
+def owned_nat_rule(rule, iface=None):
+    """A rule is plugin-owned only by its UUID or exact description."""
+    uuid = rule.get('uuid') or ''
+    description = text(rule, 'description')
+    if iface is not None:
+        return uuid == 'ocvpn-%s' % iface or description == nat_desc(iface)
+    match = re.fullmatch(r'LAN to remote via OpenConnect tunnel '
+                         r'([A-Za-z][A-Za-z0-9_]{0,14}) MASQ', description)
+    return bool(re.fullmatch(r'ocvpn-[A-Za-z][A-Za-z0-9_]{0,14}', uuid)) or bool(match)
+
+
+def reconcile_nat(root, instances, routes, source_network):
+    """Reconcile only plugin-owned Source NAT rules in an XML root."""
+    changed = False
+
+    def ensure(parent, tag):
+        nonlocal changed
+        node = parent.find(tag)
+        if node is None:
+            node = ET.SubElement(parent, tag)
+            changed = True
+        return node
+
+    def set_text(node, tag, value):
+        nonlocal changed
+        child = node.find(tag)
+        if child is None:
+            child = ET.SubElement(node, tag)
+        if (child.text or '') != value:
+            child.text = value
+            changed = True
+
+    opnsense = ensure(root, 'OPNsense')
+    firewall = ensure(opnsense, 'Firewall')
+    filt = ensure(firewall, 'Filter')
+    snat = ensure(filt, 'snatrules')
+    desired = set(routes) if source_network else set()
+
+    for iface in sorted(desired):
+        matches = [rule for rule in snat.findall('rule')
+                   if owned_nat_rule(rule, iface)]
+        rule = matches[0] if matches else None
+        for duplicate in matches[1:]:
+            snat.remove(duplicate)
+            changed = True
+        if rule is None:
+            rule = ET.SubElement(snat, 'rule')
+            rule.set('uuid', 'ocvpn-%s' % iface)
+            for tag in ('enabled', 'nonat', 'nosync', 'sequence', 'interface',
+                        'ipprotocol', 'protocol', 'source_net', 'source_not',
+                        'source_port', 'destination_net', 'destination_not',
+                        'destination_port', 'target', 'target_port', 'poolopts',
+                        'poolopts_sourcehashkey', 'staticnatport', 'log',
+                        'categories', 'tag', 'tagged', 'endpoint-independent',
+                        'description', 'audit'):
+                ET.SubElement(rule, tag)
+            changed = True
+        values = {
+            'enabled': '1', 'nonat': '0', 'nosync': '0', 'sequence': '1',
+            'interface': iface, 'ipprotocol': 'inet', 'protocol': 'any',
+            'source_net': source_network, 'source_not': '0',
+            'destination_net': ','.join(sorted(routes[iface])),
+            'destination_not': '0', 'staticnatport': '0', 'log': '0',
+            'endpoint-independent': '0', 'description': nat_desc(iface),
+        }
+        for tag, value in values.items():
+            set_text(rule, tag, value)
+
+    for rule in list(snat.findall('rule')):
+        if owned_nat_rule(rule) and text(rule, 'interface') not in desired:
+            snat.remove(rule)
+            changed = True
+    return changed
+
+
+def sync_nat(instances):
+    """Update plugin-owned Source NAT rules under the OPNsense config lock."""
+    if not os.path.exists(CONFIG_XML):
+        return False
+    with ConfigLock() as config_handle:
+        original = config_handle.read()
+        root = parse_config_bytes(original)
+        routes = {}
+        for inst in instances:
+            if inst['enabled'] and inst['server'] and inst['user']:
+                nets = routed_nets(inst['iface'])
+                if nets:
+                    routes[inst['iface']] = nets
+        changed = reconcile_nat(root, instances, routes, lan_net(root))
+        if not changed:
+            return False
+        # OPNsense keeps an open handle to config.xml and locks that inode.
+        # Replacing the inode would let a waiting Config::save() acquire the
+        # old handle and overwrite this change with stale data, so write in
+        # place while holding the same advisory lock.
+        payload = io.BytesIO()
+        ET.ElementTree(root).write(payload, encoding='utf-8',
+                                   xml_declaration=True)
+        data = payload.getvalue()
+        try:
+            config_handle.seek(0)
+            config_handle.truncate()
+            config_handle.write(data)
+            config_handle.flush()
+            os.fsync(config_handle.fileno())
+        except Exception:
+            # Restore the exact bytes if serialization or writing fails. The
+            # lock is still held, so no concurrent OPNsense writer can race.
+            config_handle.seek(0)
+            config_handle.truncate()
+            config_handle.write(original)
+            config_handle.flush()
+            os.fsync(config_handle.fileno())
+            raise
+    return True
+
+
+def parse_config_bytes(original):
+    """Parse a complete config snapshot before any destructive write."""
+    if not original or not original.strip():
+        raise RuntimeError('configuration file is empty; refusing to write it')
+    return ET.fromstring(original)
 
 
 def wan_default():
-    out = subprocess.run('netstat -rn -f inet', shell=True,
-                         capture_output=True, text=True).stdout
-    gw = iface = ''
-    for line in out.splitlines():
+    result = run(['/usr/bin/netstat', '-rn', '-f', 'inet'])
+    for line in result.stdout.splitlines():
         parts = line.split()
-        if parts and parts[0] == 'default' and len(parts) >= 4:
-            if not parts[-1].startswith('tun'):
-                gw = parts[1]
-                iface = parts[-1]
-                break
-    return gw, iface
-
-
-
-def is_unispoke(inst):
-    return inst['protocol'] == 'secoclient'
-
-
-def register_interfaces():
-    """Register dynamic tunnel interfaces into config.xml <interfaces>.
-
-    pf's interface mapping is built from config.xml <interfaces>; the
-    openconnect_interfaces() plugin hook only populates that section when
-    plugins_interfaces() runs (pluginctl -i / write_config).  Without this the
-    Source NAT rules on ocvpn* are dropped with "Interface ... not found".
-    Called directly (not through configctl) to avoid deadlocking configd, since
-    this manager can be invoked from inside a configd action.
-    """
-    subprocess.run('/usr/local/sbin/pluginctl -i',
-                   shell=True, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL)
-
-
-def reload_filter():
-    """Reload pf so Source NAT enable/disable changes take effect.
-
-    Register the dynamic tunnel interfaces first (see register_interfaces),
-    then reload the filter.  Called directly (not through configctl) to avoid
-    deadlocking configd, since this manager can be invoked from inside a
-    configd action.
-    """
-    register_interfaces()
-    subprocess.run('/usr/local/etc/rc.filter_configure skip_alias',
-                   shell=True, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL)
+        if (len(parts) >= 4 and parts[0] == 'default'
+                and not parts[-1].startswith('tun')):
+            return parts[1], parts[-1]
+    return '', ''
 
 
 def ensure_tun(inst):
-    # Destroy any stale interface holding our target name (leftover from a
-    # previous run that renamed tunN -> <iface>). Otherwise the later rename
-    # fails with "File exists" and NAT/routing break after a manual stop/start.
-    # The actual tun device is allocated by openconnect itself (no interface=
-    # in the config), then renamed to <iface> by vpnc-instance.sh.
-    sh('ifconfig %s destroy >/dev/null 2>&1' % inst['iface'])
-    # Also destroy the boot-time dummy tun30000 shell that the legacy
-    # single-instance rc created at startup (renamed to ocvpn0 in old
-    # setups, now left as an empty no-IP shell). openconnect allocates
-    # its own tunN, so this stale shell is pure noise; killing it here
-    # keeps ifconfig clean after every start.
-    if inst.get('tun'):
-        sh('ifconfig %s destroy >/dev/null 2>&1' % inst['tun'])
+    # openconnect allocates and owns its kernel tunN. Never destroy a numeric
+    # tun device by guessed name: it may belong to another configured or
+    # unrelated client. Only the explicitly configured interface is ours.
+    destroy_interface(inst['iface'])
+
+
+def interface_is_empty(iface):
+    result = run(['/sbin/ifconfig', iface])
+    return (result.returncode == 0 and 'inet ' not in result.stdout and
+            'inet6 ' not in result.stdout)
+
+
+def destroy_interface(iface):
+    """Destroy a tunnel without allowing a leaked fd to block the manager."""
+    result = run(['/usr/bin/timeout', '5', '/sbin/ifconfig', iface, 'destroy'])
+    if result.returncode == 124:
+        raise RuntimeError('interface %s is still owned by another process' % iface)
 
 
 def cleanup_legacy():
-    # The single-instance version of this plugin used run.sh + openconnect.conf
-    # and created a boot-time dummy tun30000 -> renamed ocvpn0 (with
-    # `group ocvpn`).  That script is gone now; any leftover daemon/iface is a
-    # no-IP empty shell.  Reconcile it away on every start so ifconfig stays
-    # clean across reboots.
-    sh("pkill -9 -f 'daemon.*Openconnect/run.sh' >/dev/null 2>&1")
-    sh("pkill -9 -f '%s .*/openconnect.conf' >/dev/null 2>&1" % BIN)
-    sh('ifconfig ocvpn0 destroy >/dev/null 2>&1')
-    sh('ifconfig tun30000 destroy >/dev/null 2>&1')
-    for f in ('/var/run/openconnect.log', '/usr/local/etc/openconnect.conf',
-              '/dev/ocvpn0'):
+    """Remove only the retired single-instance implementation."""
+    rows = process_table()
+    roots = set()
+    for row in rows:
+        tokens = _tokens(row['command'])
+        if any(token.endswith('/Openconnect/run.sh') for token in tokens):
+            roots.add(row['pid'])
+        if any(token == BIN for token in tokens) and any(
+                token.endswith('/openconnect.conf') for token in tokens):
+            roots.add(row['pid'])
+    by_pid = {row['pid']: row for row in rows}
+    for pid in list(roots):
+        parent = by_pid.get(by_pid[pid]['ppid'])
+        if (parent and parent['command'].startswith('daemon:') and
+                '/Openconnect/run.sh' in parent['command']):
+            roots.add(parent['pid'])
+    terminate(roots, rows, timeout=5)
+    for iface in ('ocvpn0', 'tun30000'):
+        # Never remove a configured tunnel or one that still carries an
+        # address. Only the retired dummy shell is safe to reconcile away.
+        if interface_is_empty(iface):
+            destroy_interface(iface)
+    for path in ('/var/run/openconnect.log', '/usr/local/etc/openconnect.conf',
+                 '/dev/ocvpn0'):
         try:
-            os.remove(f)
+            os.remove(path)
         except OSError:
             pass
 
 
-def pidfile(inst):
-    return '/var/run/openconnect.%s.pid' % inst['iface']
+def _childless_supervisors(rows):
+    parents = {row['ppid'] for row in rows}
+    stale = set()
+    for row in rows:
+        command = row['command']
+        if not command.startswith('daemon:'):
+            continue
+        if ('/Openconnect/run-instance.sh' not in command and
+                '/Openconnect/run-unispoke.sh' not in command):
+            continue
+        if row['pid'] not in parents:
+            stale.add(row['pid'])
+    return stale
 
 
-def logfile(inst):
-    return '/var/run/openconnect.%s.log' % inst['iface']
+def cleanup_stale_supervisors():
+    """Remove a plugin daemon wrapper that no longer owns a runner.
 
+    Pre-1.2.5 daemon titles did not contain the interface name. Such a wrapper
+    can survive after its runner and client were stopped and would otherwise
+    be invisible to exact per-instance reconciliation.
 
-def running(inst):
-    pf = pidfile(inst)
-    if not os.path.exists(pf):
-        return None
-    try:
-        pid = int(open(pf).read().strip())
-    except Exception:
-        return None
-    try:
-        os.kill(pid, 0)
-        return pid
-    except OSError:
-        return None
-
-
-def running_pids(instances):
-    """Return [(instance, pid), ...] for every live OpenConnect instance."""
-    return [(inst, pid) for inst in instances for pid in [running(inst)] if pid]
-
-
-def sync_service_pidfile(instances):
-    """Keep the aggregate pidfile consumed by OPNsense's Services widget.
-
-    The core checker expects a concrete file and uses pgrep -nF, so it cannot
-    consume per-instance wildcard pidfiles. Write all live child PIDs (one per
-    line), or remove the file when all instances are down. The widget then
-    means one or more instances are running, without core OPNsense changes.
+    A supervised daemon(8) is briefly childless while it respawns its child,
+    so one snapshot is not proof of an orphan: the wrapper must stay childless
+    across a second snapshot before it is terminated.
     """
-    path = '/var/run/openconnect.pid'
-    pids = [pid for _inst, pid in running_pids(instances)]
+    stale = _childless_supervisors(process_table())
+    if not stale:
+        return
+    time.sleep(2)
+    rows = process_table()
+    still_stale = _childless_supervisors(rows) & stale
+    if still_stale:
+        terminate(still_stale, rows, timeout=3)
+
+
+def _pid_alive(pid):
+    # Zombie/reparented clients can make kill(pid, 0) succeed even though the
+    # process no longer appears in ps. Ask the process table instead.
+    result = run(['/bin/ps', '-p', str(pid), '-o', 'pid,stat', '-ww'])
+    rows = [line.split() for line in result.stdout.splitlines()[1:]]
+    if not any(row and row[0] == str(pid) for row in rows):
+        return False
+    return not any(len(row) > 1 and row[1].startswith('Z') for row in rows)
+
+
+def _signal(pid, signal_name):
+    if pid <= 1 or pid == os.getpid():
+        return
     try:
-        if pids:
-            with open(path, 'w') as f:
-                f.write(''.join('%d\n' % pid for pid in pids))
-        elif os.path.exists(path):
-            os.remove(path)
-    except OSError:
-        pass
+        os.kill(pid, getattr(signal, 'SIG' + signal_name))
+    except ProcessLookupError:
+        return
+    except (OSError, AttributeError) as error:
+        # Never fail silently: a missing signal name would turn stop into a
+        # no-op while processes keep the tunnel and routes alive.
+        raise RuntimeError('cannot signal pid %d with %s: %s' %
+                           (pid, signal_name, error))
+
+
+def terminate(pids, rows, timeout=10):
+    """Terminate exact PIDs and their descendants; never use pkill."""
+    targets = descendants(set(pids), rows)
+    supervisors = {row['pid'] for row in rows
+                   if row['command'].startswith('daemon:')}
+    supervisor_targets = targets & supervisors
+    child_targets = targets - supervisor_targets
+
+    def signal_until_gone(pids, signal_name, wait):
+        for pid in pids:
+            _signal(pid, signal_name)
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if not any(_pid_alive(pid) for pid in pids):
+                return
+            time.sleep(0.25)
+
+    # daemon(8) may restart its child while handling TERM. Kill the supervisor
+    # first so no replacement runner/client can appear, then stop the exact
+    # child set captured from the same process-table snapshot.
+    signal_until_gone(sorted(supervisor_targets), 'KILL', 3)
+    signal_until_gone(sorted(child_targets), 'TERM', timeout)
+    signal_until_gone(sorted(child_targets), 'KILL', 3)
 
 
 def stop_instance(inst):
-    pf = pidfile(inst)
-    pid = running(inst)
-    # Tell the supervised runner not to reconnect before we kill anything.
-    try:
-        with open('/var/run/openconnect.%s.stop' % inst['iface'], 'w') as f:
-            f.write('1\n')
-    except OSError:
-        pass
-    # daemon(8) -r would respawn the child, so kill the supervisor first.
-    # The pidfile holds the child pid; the daemon master is its parent.
-    if pid:
+    """Stop every process belonging to exactly this instance."""
+    atomic_write(stop_path(inst), '1\n', 0o600)
+    # A process can exec or spawn while another one is being stopped. Keep
+    # reconciling fresh snapshots until the instance owns no process at all.
+    for _attempt in range(6):
+        roles, _targets = process_snapshot(inst)
+        roots = set().union(*roles.values())
+        if not roots:
+            break
+        terminate(roots, process_table(), timeout=3)
+        time.sleep(0.25)
+    else:
+        raise RuntimeError('could not stop all processes for %s' % inst['iface'])
+
+    for role in ('supervisor', 'runner', 'client'):
         try:
-            out = subprocess.run('ps -o ppid= -p %d' % pid, shell=True,
-                                 capture_output=True, text=True).stdout
-            ppid = int(out.strip().split()[0])
-            if ppid > 1:
-                sh('kill -TERM %d' % ppid)
-        except Exception:
+            os.remove(state_path(inst, role))
+        except OSError:
             pass
-        sh('kill -TERM %d' % pid)
-        for _ in range(15):
-            try:
-                os.kill(pid, 0)
-                time.sleep(1)
-            except OSError:
-                break
-        sh('kill -KILL %d' % pid)
-    # fallback: match the full child command line (contains <iface>.conf)
-    sh("pkill -f '%s .*%s.conf'" % (BIN, inst['iface']))
-    # UniSpoke child runs as `unispoke ... -vpn-name <iface> ...`
-    if is_unispoke(inst):
-        sh("pkill -f '%s .*-vpn-name %s'" % (UNISPOKE_BIN, inst['iface']))
-        sh("pkill -f '%s .*-vpn-name=%s'" % (UNISPOKE_BIN, inst['iface']))
-        sh("ifconfig %s destroy >/dev/null 2>&1" % inst['iface'])
-    # kill any leftover daemon wrappers for this instance (stale from reloads)
-    sh("pkill -f 'daemon.*run-instance.sh.*%s'" % inst['iface'])
-    sh("pkill -f 'daemon.*run-unispoke.sh.*%s'" % inst['iface'])
-    sh("pkill -f '%s .*%s.conf'" % (BIN, inst['iface']))
-    if os.path.exists(pf):
-        os.remove(pf)
-    # keep physical WAN default if this instance stole it
-    gw_file = '/var/run/openconnect_%s.wan_gw' % inst['iface']
-    if os.path.exists(gw_file):
-        gw = wan_default()[0]
-        saved = open(gw_file).read().split('\n')
-        want = saved[0] if saved else ''
-        if want and gw != want:
-            sh('route delete default >/dev/null 2>&1')
-            sh('route add default %s >/dev/null 2>&1' % want)
+    for path in (legacy_pidfile(inst), stop_path(inst)):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    # Destroying a tun device blocks while any client still owns its fd. Never
+    # destroy before the exact process set has disappeared.
+    if not any(instance_processes(inst).values()):
+        destroy_interface(inst['iface'])
+    _restore_wan(inst)
+    sync_service_pidfile(load_instances(validate=False))
+
+
+def _restore_wan(inst):
+    path = os.path.join(RUNDIR, 'openconnect_%s.wan_gw' % inst['iface'])
+    try:
+        with open(path) as handle:
+            saved = handle.read().splitlines()
+    except OSError:
+        return
+    gateway = saved[0] if saved else ''
+    interface = saved[1] if len(saved) > 1 else ''
+    current_gw, current_if = wan_default()
+    if not gateway or (current_gw == gateway and
+                       (not interface or current_if == interface)):
+        return
+    run(['/sbin/route', 'delete', 'default'])
+    command = ['/sbin/route', 'add', 'default', gateway]
+    if interface:
+        command += ['-ifp', interface]
+    run(command)
 
 
 def start_instance(inst):
     write_instance_files(inst)
     ensure_tun(inst)
-    gw, gwi = wan_default()
-    gw_file = '/var/run/openconnect_%s.wan_gw' % inst['iface']
-    with open(gw_file, 'w') as f:
-        f.write('%s\n%s\n' % (gw, gwi))
-    if os.path.exists(logfile(inst)):
+    gateway, interface = wan_default()
+    atomic_write(os.path.join(RUNDIR, 'openconnect_%s.wan_gw' % inst['iface']),
+                 '%s\n%s\n' % (gateway, interface), 0o600)
+    try:
         os.remove(logfile(inst))
+    except OSError:
+        pass
+    for role in ('supervisor', 'runner', 'client'):
+        try:
+            os.remove(state_path(inst, role))
+        except OSError:
+            pass
+    try:
+        os.remove(stop_path(inst))
+    except OSError:
+        pass
     runner = UNISPOKE_RUNNER if is_unispoke(inst) else RUNNER
-    cmd = "daemon -r -R 30 -p %s -o %s %s %s" % (
-        pidfile(inst), logfile(inst), runner, inst['iface'])
-    sh(cmd)
+    # -f closes inherited stdio. Without it daemon's descendant keeps the
+    # manager's capture pipe open and subprocess.run() never returns.
+    command = [DAEMON, '-f', '-r', '-R', '30',
+               '-P', state_path(inst, 'supervisor'),
+               '-p', state_path(inst, 'runner'),
+               '-o', logfile(inst),
+               '-t', 'openconnect-%s' % inst['iface'],
+               runner, inst['iface']]
+    result = run(command)
+    if result.returncode:
+        raise RuntimeError('daemon failed for %s: %s' %
+                           (inst['iface'], result.stderr.strip()))
 
 
-def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ('start', 'stop', 'restart',
-                                                 'status', 'sync'):
-        print('usage: run_instances.py (start|stop|restart|sync|status)')
-        return 1
-    action = sys.argv[1]
+def sync_service_pidfile(instances):
+    """Write live client PIDs for OPNsense's Services widget."""
+    pids = []
+    for inst in instances:
+        pids.extend(sorted(instance_processes(inst)['client']))
+    if pids:
+        atomic_write(SERVICE_PIDFILE, ''.join('%d\n' % pid for pid in pids), 0o644)
+    else:
+        try:
+            os.remove(SERVICE_PIDFILE)
+        except OSError:
+            pass
 
-    # status is read-only: no lock needed.  All mutating actions serialize
-    # on the global flock so a configd-driven sync cannot interleave with a
-    # manual restart and leave an instance double-started or orphaned.
-    with _mutate_lock():
-        return _run_action(action)
+
+def _ghost_instance(iface):
+    return {'iface': iface, 'uuid': '', 'server': '',
+            'protocol': 'anyconnect'}
+
+
+def reconcile_instances(instances):
+    """Converge every configured and stale instance to one healthy session."""
+    started = 0
+    active = {inst['iface'] for inst in instances}
+    for inst in instances:
+        configured = inst['enabled'] and inst['server'] and inst['user']
+        if not configured:
+            stop_instance(inst)
+            continue
+        conf_path = os.path.join(CONFDIR, '%s.conf' % inst['iface'])
+        try:
+            with open(conf_path) as handle:
+                old_conf = handle.read()
+        except OSError:
+            old_conf = None
+        if old_conf == rendered_conf(inst) and instance_healthy(inst):
+            continue
+        stop_instance(inst)
+        start_instance(inst)
+        started += 1
+
+    # Config files are the durable record of instances removed from the GUI.
+    for conf in glob.glob(os.path.join(CONFDIR, '*.conf')):
+        iface = os.path.splitext(os.path.basename(conf))[0]
+        if iface not in active and IFACE_RE.fullmatch(iface):
+            stop_instance(_ghost_instance(iface))
+    return started
+
+
+def status_instances(instances):
+    for inst in instances:
+        roles = instance_processes(inst)
+        clients = sorted(roles['client'])
+        if instance_healthy(inst):
+            state = 'running as pid %d' % clients[0]
+        elif clients:
+            state = 'degraded (client pid %s; duplicate or no tunnel route)' % (
+                ','.join(str(pid) for pid in clients))
+        else:
+            state = 'not running'
+        print('%-10s %-28s %s' % (inst['iface'], inst['server'], state))
+    if not instances:
+        print('openconnect: no instances configured')
+
+
+def reload_filter():
+    """Re-register dynamic interfaces and reload the filter rules."""
+    run(['/usr/local/sbin/pluginctl', '-i'])
+    run(['/usr/local/etc/rc.filter_configure', 'skip_alias'])
 
 
 def _run_action(action):
-    instances = load_instances()
-    cleanup_legacy()
-
+    # Stop must remain available even when a bad GUI edit prevents a start.
+    instances = load_instances(validate=action not in ('stop', 'nat'))
+    if action != 'status':
+        # Every mutating action, including the background NAT refresh, must
+        # first clear duplicate boot scripts: one of them starting a client
+        # would otherwise race the reconciliation that follows.
+        for name in quarantine_duplicate_rc_scripts():
+            print('quarantined duplicate rc.d script: %s' % name)
+    if action == 'nat':
+        # Refresh plugin-owned Source NAT only. The supervised runner calls
+        # this after it reconnects on its own, so routes that changed between
+        # attempts cannot leave the tunnel unreachable until the next
+        # manager action. A background refresh must never fail on a bad GUI
+        # edit, hence the unvalidated instance list (interface names are
+        # still checked by validate_iface()).
+        if sync_nat(instances):
+            reload_filter()
+        return 0
+    if action != 'status':
+        cleanup_legacy()
+        cleanup_stale_supervisors()
     if action == 'stop':
         for inst in instances:
             stop_instance(inst)
-
-    if action in ('start', 'restart'):
-        # restart reuses the sync semantics: only stop instances that are
-        # not running, misconfigured or have a changed conf file; healthy
-        # untouched tunnels keep their session (no needless reconnect).
-        started = 0
-        active_ifaces = set()
-        for inst in instances:
-            active_ifaces.add(inst['iface'])
-            pid = running(inst)
-            if not inst['enabled'] or not inst['server'] or not inst['user']:
-                if pid:
-                    stop_instance(inst)
-                continue
-            conf_path = os.path.join(CONFDIR, '%s.conf' % inst['iface'])
-            new_conf = render_unispoke_conf(inst) if is_unispoke(inst) else render_conf(inst)
-            old_conf = None
-            if os.path.exists(conf_path):
-                with open(conf_path) as f:
-                    old_conf = f.read()
-            if pid and old_conf == new_conf:
-                continue
-            if pid:
-                stop_instance(inst)
-            start_instance(inst)
-            started += 1
-        # stop instances that disappeared from the config entirely
-        for conf in glob.glob(os.path.join(CONFDIR, '*.conf')):
-            iface = os.path.splitext(os.path.basename(conf))[0]
-            if iface not in active_ifaces:
-                ghost = dict(instances[0]) if instances else {
-                    'iface': iface, 'tun': '', 'uuid': '', 'server': '',
-                }
-                ghost['iface'] = iface
-                stop_instance(ghost)
-        wait_for_routes([i['iface'] for i in instances if i['enabled']
-                         and i['server'] and i['user']])
+    elif action in ('start', 'restart', 'sync'):
+        started = reconcile_instances(instances)
+        pending = wait_for_routes([inst['iface'] for inst in instances
+                                   if inst['enabled'] and inst['server']
+                                   and inst['user']])
         sync_service_pidfile(instances)
-        print('%d instance(s) started' % started)
-
-    if action == 'sync':
-        started = 0
-        active_ifaces = set()
-        for inst in instances:
-            active_ifaces.add(inst['iface'])
-            conf_path = os.path.join(CONFDIR, '%s.conf' % inst['iface'])
-            new_conf = render_unispoke_conf(inst) if is_unispoke(inst) else render_conf(inst)
-            old_conf = None
-            if os.path.exists(conf_path):
-                with open(conf_path) as f:
-                    old_conf = f.read()
-            pid = running(inst)
-            if not inst['enabled'] or not inst['server'] or not inst['user']:
-                if pid:
-                    stop_instance(inst)
-                continue
-            if pid and old_conf == new_conf:
-                # untouched and healthy: leave it alone
-                continue
-            if pid:
-                stop_instance(inst)
-            start_instance(inst)
-            started += 1
-        # stop instances that disappeared from the config entirely
-        for conf in glob.glob(os.path.join(CONFDIR, '*.conf')):
-            iface = os.path.splitext(os.path.basename(conf))[0]
-            if iface not in active_ifaces:
-                ghost = dict(instances[0]) if instances else {
-                    'iface': iface, 'tun': '', 'uuid': '', 'server': '',
-                }
-                ghost['iface'] = iface
-                stop_instance(ghost)
-        wait_for_routes([i['iface'] for i in instances if i['enabled']
-                       and i['server'] and i['user']])
+        verb = 'synced' if action == 'sync' else 'started'
+        print('%d instance(s) %s' % (started, verb))
+        if pending:
+            print('route pending: %s' % ', '.join(sorted(pending)))
+    else:
+        status_instances(instances)
         sync_service_pidfile(instances)
-        print('%d instance(s) synced' % started)
-
-    if action in ('start', 'stop', 'restart', 'sync'):
-        # Reconcile Source NAT AFTER tunnels are up/down, so the destination
-        # follows the routes the VPN server actually pushed (and the rule is
-        # removed when an instance is down or disabled).  Always re-register
-        # the dynamic tunnel interfaces and reload pf afterwards: the NAT
-        # rules only take effect once config.xml <interfaces> contains the
-        # ocvpn* entries, which is refreshed by register_interfaces().
-        sync_nat(instances)
-        reload_filter()
         return 0
 
-    # status
-    live = dict((inst['iface'], pid) for inst, pid in running_pids(instances))
-    for inst in instances:
-        pid = live.get(inst['iface'])
-        state = 'running as pid %d' % pid if pid else 'not running'
-        print('%-10s %-28s %s' % (inst['iface'], inst['server'], state))
-    sync_service_pidfile(instances)
-    if not instances:
-        print('openconnect: no instances configured')
+    sync_nat(instances)
+    reload_filter()
     return 0
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in (
+            'start', 'stop', 'restart', 'status', 'sync', 'nat'):
+        print('usage: run_instances.py (start|stop|restart|sync|status|nat)')
+        return 1
+    action = sys.argv[1]
+    try:
+        # status refreshes the aggregate service pidfile, so it must not race
+        # a start/stop reconciliation that is changing the same process set.
+        with ManagerLock():
+            return _run_action(action)
+    except (ConfigError, ET.ParseError, RuntimeError) as error:
+        print('openconnect: %s' % error, file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':
