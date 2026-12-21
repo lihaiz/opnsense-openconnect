@@ -489,19 +489,51 @@ def nat_desc(iface):
     return 'LAN to remote via OpenConnect tunnel %s MASQ' % iface
 
 
+def egress_nat_uuid(iface):
+    return 'ocvpn-egress-%s' % iface
+
+
+def egress_nat_desc(iface):
+    return 'LAN to internet via OpenConnect tunnel %s MASQ' % iface
+
+
 def owned_nat_rule(rule, iface=None):
     """A rule is plugin-owned only by its UUID or exact description."""
     uuid = rule.get('uuid') or ''
     description = text(rule, 'description')
     if iface is not None:
-        return uuid == 'ocvpn-%s' % iface or description == nat_desc(iface)
+        return (uuid in ('ocvpn-%s' % iface, egress_nat_uuid(iface)) or
+                description in (nat_desc(iface), egress_nat_desc(iface)))
     match = re.fullmatch(r'LAN to remote via OpenConnect tunnel '
                          r'([A-Za-z][A-Za-z0-9_]{0,14}) MASQ', description)
-    return bool(re.fullmatch(r'ocvpn-[A-Za-z][A-Za-z0-9_]{0,14}', uuid)) or bool(match)
+    egress = re.fullmatch(r'LAN to internet via OpenConnect tunnel '
+                          r'([A-Za-z][A-Za-z0-9_]{0,14}) MASQ', description)
+    return (bool(re.fullmatch(r'ocvpn-(egress-)?[A-Za-z][A-Za-z0-9_]{0,14}',
+                              uuid)) or bool(match) or bool(egress))
+
+
+def policy_gateway_enabled(root, iface):
+    """True when the operator exposed this tunnel to OPNsense policy routing."""
+    node = root.find('interfaces/%s' % iface)
+    if node is None:
+        return False
+    return text(node, 'gateway_interface') == '1'
 
 
 def reconcile_nat(root, instances, routes, source_network):
-    """Reconcile only plugin-owned Source NAT rules in an XML root."""
+    """Reconcile only plugin-owned Source NAT rules in an XML root.
+
+    Two kinds of rules are owned by this plugin, both keyed by an exact UUID
+    or description so user-created rules are never touched:
+
+    * the pushed-route rule, whose destinations follow the routes the server
+      actually installed on the tunnel;
+    * the egress rule, created only when the operator exposed the tunnel to
+      OPNsense policy routing. Policy-routed traffic leaves with the LAN
+      source address, which the VPN server drops, so it has to be translated
+      to the tunnel address. Without it the tunnel is up while every
+      policy-routed client stays offline.
+    """
     changed = False
 
     def ensure(parent, tag):
@@ -526,17 +558,20 @@ def reconcile_nat(root, instances, routes, source_network):
     filt = ensure(firewall, 'Filter')
     snat = ensure(filt, 'snatrules')
     desired = set(routes) if source_network else set()
+    egress = {iface for iface in desired
+              if policy_gateway_enabled(root, iface)}
 
-    for iface in sorted(desired):
+    def upsert(uuid, description, interface, destination):
+        nonlocal changed
         matches = [rule for rule in snat.findall('rule')
-                   if owned_nat_rule(rule, iface)]
+                   if rule.get('uuid') == uuid or text(rule, 'description') == description]
         rule = matches[0] if matches else None
         for duplicate in matches[1:]:
             snat.remove(duplicate)
             changed = True
         if rule is None:
             rule = ET.SubElement(snat, 'rule')
-            rule.set('uuid', 'ocvpn-%s' % iface)
+            rule.set('uuid', uuid)
             for tag in ('enabled', 'nonat', 'nosync', 'sequence', 'interface',
                         'ipprotocol', 'protocol', 'source_net', 'source_not',
                         'source_port', 'destination_net', 'destination_not',
@@ -548,17 +583,32 @@ def reconcile_nat(root, instances, routes, source_network):
             changed = True
         values = {
             'enabled': '1', 'nonat': '0', 'nosync': '0', 'sequence': '1',
-            'interface': iface, 'ipprotocol': 'inet', 'protocol': 'any',
+            'interface': interface, 'ipprotocol': 'inet', 'protocol': 'any',
             'source_net': source_network, 'source_not': '0',
-            'destination_net': ','.join(sorted(routes[iface])),
+            'destination_net': destination,
             'destination_not': '0', 'staticnatport': '0', 'log': '0',
-            'endpoint-independent': '0', 'description': nat_desc(iface),
+            'endpoint-independent': '0', 'description': description,
         }
         for tag, value in values.items():
             set_text(rule, tag, value)
+        return rule
+
+    for iface in sorted(desired):
+        upsert('ocvpn-%s' % iface, nat_desc(iface), iface,
+               ','.join(sorted(routes[iface])))
+    for iface in sorted(egress):
+        upsert(egress_nat_uuid(iface), egress_nat_desc(iface), iface, 'any')
 
     for rule in list(snat.findall('rule')):
-        if owned_nat_rule(rule) and text(rule, 'interface') not in desired:
+        if not owned_nat_rule(rule):
+            continue
+        uuid = rule.get('uuid') or ''
+        interface = text(rule, 'interface')
+        if uuid.startswith('ocvpn-egress-'):
+            if interface not in egress:
+                snat.remove(rule)
+                changed = True
+        elif interface not in desired:
             snat.remove(rule)
             changed = True
     return changed

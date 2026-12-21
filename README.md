@@ -34,6 +34,11 @@ and dynamic Source NAT based on the routes each VPN server actually pushes.
   never deleted.
 - Refreshes Source NAT after every supervised reconnect, so a session that
   re-establishes on its own does not leave the remote LAN unreachable.
+- Policy routing support: when an instance is exposed to the OPNsense gateway
+  model (`Interfaces -> [tunnel] -> Use as gateway interface`), the plugin adds
+  a Source NAT rule for `any` destination. Policy-routed traffic otherwise
+  leaves with the LAN source address, which the VPN server drops, so the
+  tunnel is up while every policy-routed client stays offline.
 
 ### UniSpoke backend (Huawei SecoClient / SVN)
 
@@ -147,6 +152,11 @@ pfctl -sn | grep 'nat on ocvpn'
 - **自动重连后会重新刷新 Source NAT**：runner 自行重连成功后会调用
   `run_instances.py nat` 重新按当前推送路由生成 NAT，避免隧道恢复后远端网段
   仍不可达、必须手动点一次按钮才通。
+- **支持策略路由出网**：把实例暴露给 OPNsense 网关模型
+  （`Interfaces -> [隧道接口] -> Use as gateway interface`）后，插件会额外生成
+  一条目的为 `any` 的 Source NAT。否则策略路由的流量仍以 `192.168.30.x` 源地址
+  进入隧道，会被 VPN 服务端丢弃 —— 表现为“隧道已连接、规则也命中，但客户端
+  完全上不了网”。该规则只在启用网关接口时才生成，不影响未做策略路由的部署。
 - 主页 Services 状态支持多实例：只要任一实例在线就显示 running；状态来自
   `/var/run/openconnect.pid` 聚合 PID 文件，全部停止时该文件自动删除。
 

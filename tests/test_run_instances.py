@@ -241,6 +241,64 @@ class NatTests(unittest.TestCase):
         self.assertIn(user_rule, list(snat))
 
 
+class EgressNatTests(unittest.TestCase):
+    def make_root(self, gateway_interface='1'):
+        root = ET.Element('opnsense')
+        interfaces = ET.SubElement(root, 'interfaces')
+        node = ET.SubElement(interfaces, 'ocvpn1')
+        ET.SubElement(node, 'gateway_interface').text = gateway_interface
+        snat = ET.SubElement(ET.SubElement(ET.SubElement(ET.SubElement(
+            root, 'OPNsense'), 'Firewall'), 'Filter'), 'snatrules')
+        return root, snat
+
+    def rules(self, snat):
+        return {rule.get('uuid'): rule for rule in snat.findall('rule')}
+
+    def test_egress_rule_added_when_tunnel_is_a_policy_gateway(self):
+        root, snat = self.make_root('1')
+        changed = manager.reconcile_nat(
+            root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
+        self.assertTrue(changed)
+        found = self.rules(snat)
+        self.assertIn('ocvpn-ocvpn1', found)
+        self.assertIn('ocvpn-egress-ocvpn1', found)
+        egress = found['ocvpn-egress-ocvpn1']
+        self.assertEqual(egress.find('destination_net').text, 'any')
+        self.assertEqual(egress.find('interface').text, 'ocvpn1')
+        self.assertEqual(egress.find('source_net').text, '192.168.30.0/24')
+        self.assertEqual(egress.find('description').text,
+                         manager.egress_nat_desc('ocvpn1'))
+
+    def test_no_egress_rule_without_policy_gateway(self):
+        root, snat = self.make_root('0')
+        manager.reconcile_nat(
+            root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
+        self.assertNotIn('ocvpn-egress-ocvpn1', self.rules(snat))
+
+    def test_egress_rule_removed_when_gateway_disabled(self):
+        root, snat = self.make_root('1')
+        manager.reconcile_nat(
+            root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
+        node = root.find('interfaces/ocvpn1/gateway_interface')
+        node.text = '0'
+        manager.reconcile_nat(
+            root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
+        self.assertNotIn('ocvpn-egress-ocvpn1', self.rules(snat))
+        self.assertIn('ocvpn-ocvpn1', self.rules(snat))
+
+    def test_user_rule_with_any_destination_is_never_claimed(self):
+        root, snat = self.make_root('1')
+        user_rule = ET.SubElement(snat, 'rule', uuid='user-uuid')
+        for tag, value in (('interface', 'ocvpn1'),
+                           ('description', 'my own masq'),
+                           ('destination_net', 'any')):
+            ET.SubElement(user_rule, tag).text = value
+        manager.reconcile_nat(
+            root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
+        self.assertIn(user_rule, list(snat))
+        self.assertEqual(user_rule.find('description').text, 'my own masq')
+
+
 class ConfigWriteTests(unittest.TestCase):
     def test_empty_config_is_never_overwritten(self):
         with self.assertRaises(RuntimeError):
