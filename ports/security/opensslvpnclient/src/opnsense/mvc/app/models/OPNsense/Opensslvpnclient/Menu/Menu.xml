@@ -1,0 +1,9 @@
+<menu>
+    <VPN>
+        <Opensslvpnclient cssClass="fa fa-lock fa-fw" order="16">
+            <Instances order="10" url="/ui/opensslvpnclient/general/index#pane_instances"/>
+            <Status order="20" url="/ui/opensslvpnclient/general/index#pane_status"/>
+            <LogFile order="30" VisibleName="Log File" url="/ui/opensslvpnclient/general/index#pane_logs"/>
+        </Opensslvpnclient>
+    </VPN>
+</menu>

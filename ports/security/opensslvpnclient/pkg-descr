@@ -1,0 +1,11 @@
+An independent, multi-instance SSL VPN client for OPNsense.
+
+This plugin provides Cisco AnyConnect, Juniper, Pulse, GlobalProtect, F5,
+Fortinet and Array Networks protocols through OpenConnect, plus Huawei
+SecoClient gateways through the bundled UniSpoke client.
+
+The plugin uses its own os-opensslvpnclient package, GUI namespace,
+configuration node and service. Installing or upgrading os-openconnect cannot
+overwrite its files.
+
+WWW: https://github.com/lihaiz/opnsense-openconnect

@@ -1,0 +1,60 @@
+name: Build OPNsense package
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Run tests and build on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '15.1'
+          sync: rsync
+          copyback: true
+          prepare: |
+            pkg install -y python3
+          run: |
+            set -eu
+            python3 -m unittest discover -s tests -v
+            VERSION=2.0.0
+            case "$GITHUB_REF" in
+              refs/tags/v*) VERSION="${GITHUB_REF#refs/tags/v}" ;;
+            esac
+            env VERSION="$VERSION" sh scripts/build_native_pkg.sh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: os-opensslvpnclient-package
+          path: |
+            dist/os-opensslvpnclient-*.pkg
+            dist/os-opensslvpnclient-*.pkg.sha256
+            dist/install.sh
+            dist/pkg-version.txt
+            dist/version.json
+          if-no-files-found: error
+
+      - name: Publish tagged release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/os-opensslvpnclient-*.pkg
+            dist/os-opensslvpnclient-*.pkg.sha256
+            dist/install.sh
+            dist/pkg-version.txt
+            dist/version.json

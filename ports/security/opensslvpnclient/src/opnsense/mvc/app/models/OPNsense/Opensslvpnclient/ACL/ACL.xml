@@ -1,0 +1,9 @@
+<acl>
+    <page-opensslvpnclient>
+        <name>VPN: OpenSSL VPN Client</name>
+        <patterns>
+            <pattern>ui/opensslvpnclient/*</pattern>
+            <pattern>api/opensslvpnclient/*</pattern>
+        </patterns>
+    </page-opensslvpnclient>
+</acl>

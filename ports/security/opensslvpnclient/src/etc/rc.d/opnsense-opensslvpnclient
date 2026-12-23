@@ -1,0 +1,38 @@
+#!/bin/sh
+#
+# PROVIDE: opnsense-opensslvpnclient
+# REQUIRE: SERVERS
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=opensslvpnclient
+start_cmd=opensslvpnclient_start
+stop_cmd=opensslvpnclient_stop
+status_cmd=opensslvpnclient_status
+rcvar=opensslvpnclient_enable
+
+load_rc_config opnsense-opensslvpnclient
+
+manager=/usr/local/opnsense/scripts/OPNsense/Opensslvpnclient/run_instances.py
+
+: ${opensslvpnclient_enable:="NO"}
+
+opensslvpnclient_status()
+{
+	${manager} status
+}
+
+opensslvpnclient_stop()
+{
+	echo "stopping OpenSSL VPN Client (all instances)"
+	${manager} stop
+}
+
+opensslvpnclient_start()
+{
+	echo "starting OpenSSL VPN Client (enabled instances)"
+	${manager} start
+}
+
+run_rc_command "${1}"

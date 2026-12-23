@@ -1,0 +1,5 @@
+{% if helpers.exists('OPNsense.opensslvpnclient.instances.instance') %}
+opensslvpnclient_enable="YES"
+{% else %}
+opensslvpnclient_enable="NO"
+{% endif %}

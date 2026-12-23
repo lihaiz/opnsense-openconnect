@@ -1,249 +1,241 @@
-# OPNsense OpenConnect Multi-Instance Client
+# os-opensslvpnclient
 
-A generic multi-instance OpenConnect / SSL VPN client add-on for OPNsense.
-It keeps the native OPNsense GUI workflow, while allowing several OpenConnect
-connections to run in parallel with independent interfaces, PID files, logs,
-and dynamic Source NAT based on the routes each VPN server actually pushes.
+面向 OPNsense 的独立多实例 SSL VPN 客户端插件。它使用系统包
+`openconnect` 连接 AnyConnect 兼容网关，也内置 UniSpoke，可连接华为
+SecoClient / SVN 网关。
 
-## Features
+本项目是从 `opnsense-openconnect` 的定制版本演进而来，但从 `2.0.0` 起已经
+是独立插件：包名、GUI、PHP 命名空间、配置节点、进程、rc.d 服务、日志和 NAT
+归属全部使用 `opensslvpnclient` 命名空间。安装或升级官方 `os-openconnect`
+不会覆盖本插件的文件，本插件也不依赖官方插件。
 
-- GUI-managed multiple OpenConnect instances.
-- Two protocol backends:
-  - **OpenConnect** — Cisco AnyConnect, Juniper, Pulse, GlobalProtect, F5,
-    Fortinet, and Array.
-  - **UniSpoke** (`secoclient`) — Huawei SecoClient / SVN SSL VPN, supporting
-    both the **Legacy** and **V1** UniVPN protocols with native TUN mode.
-- Independent tunnel interface names and runtime files per instance.
-- Preserves the physical WAN default route (split tunnel friendly).
-- Generates Source NAT from the routes actually pushed by each server.
-- No hardcoded VPN endpoint, credential, interface, LAN network, or remote
-  subnet in the source tree.
-- Dashboard Services status understands multi-instance operation: the service
-  is running when at least one configured instance is online.
-- Reconciles duplicate, orphaned and stale sessions after reboot or an
-  interrupted restart by verifying exact process identities, not PID files.
-- Preserves user-created firewall/NAT rules; only rules carrying this
-  plugin's UUID or description are managed.
-- Quarantines duplicate `rc.d` copies left behind by manual debugging. FreeBSD
-  boots every executable script in `/usr/local/etc/rc.d` that has a
-  `# PROVIDE:` line, and `rc.subr` skips only the exact suffixes `.bak` and
-  `.orig`. Timestamped backups such as `opnsense-openconnect.bak-2026...` and
-  `opnsense-openconnect.bak2` therefore started a second set of clients on
-  every reboot, fighting over the tunnel, the default route and the NAT rules.
-  Such files are moved to `/usr/local/etc/rc.d.disabled-openconnect-backups`,
-  never deleted.
-- Refreshes Source NAT after every supervised reconnect, so a session that
-  re-establishes on its own does not leave the remote LAN unreachable.
-- Optional policy routing: leave **Use as gateway interface** off for a plain
-  VPN client that only consumes the routes pushed by the server. Tick it on the
-  instance in `Services -> OpenConnect` when selected clients must be routed
-  into the tunnel by firewall policy. The choice is stored on the instance, so
-  it survives configuration saves and reconnects; the plugin then exposes the
-  tunnel to the OPNsense gateway model and adds a Source NAT rule for `any`
-  destination. Policy-routed traffic otherwise leaves with the LAN source
-  address, which the VPN server drops, so the tunnel is up while every
-  policy-routed client stays offline.
+## 功能
 
-### UniSpoke backend (Huawei SecoClient / SVN)
+- `VPN -> OpenSSL VPN Client` 中管理多个连接，每个实例有独立的接口、配置、
+  进程、日志和重连守护。
+- OpenConnect 后端支持 Cisco AnyConnect、Juniper、Pulse、GlobalProtect、F5、
+  Fortinet 和 Array Networks。
+- UniSpoke 后端支持华为 SecoClient / SVN 的 Legacy 和 V1 模式，随包提供
+  FreeBSD amd64 二进制。
+- 默认保持物理 WAN 默认路由不变，适合只消费 VPN 服务端推送路由的旁路客户端。
+- 根据服务端实际推送的路由动态维护 Source NAT，不写死远端网段。
+- 自动隔离遗留的重复 rc.d 脚本，避免重启后多套客户端争抢隧道和 NAT。
+- 可选把隧道作为策略路由网关，为指定客户端或别名提供独立出口。
+- 提供原生 FreeBSD `.pkg`、GitHub Release 安装脚本和内置升级命令。
 
-This package bundles
-[UniSpoke](https://github.com/NixaVulpi/UniSpoke), a standalone Go client that
-implements both the **Legacy** and **V1** UniVPN protocols and creates its own
-TUN adapter. Select `Huawei SecoClient (UniSpoke)` as the protocol for such a
-gateway; mode and transport auto-detect, and can be forced per instance when a
-gateway is misjudged.
+## 环境要求
 
-Huawei SVN gateways almost always present a self-signed, SAN-less device
-certificate (CN like `LOCAL-xxxxxxxxxxxx`), so TLS verification fails with
-`x509: certificate is not valid for any names`. For such a gateway, open the
-instance and tick **Skip TLS certificate verification** (the `allowinsecure`
-field); for UniSpoke this maps to `-insecure` and is required, not optional.
+- OPNsense 26.7 / FreeBSD 15 amd64（当前发布包的目标 ABI）。
+- 系统包 `openconnect`、`vpnc-scripts`。安装脚本会自动安装依赖。
+- root 权限。
 
-## Installation
+不需要安装官方 `os-openconnect`。如果系统里已经安装，本插件也不会覆盖它的
+文件，二者可以共存。
 
-### One-command install (recommended)
+## 安装
 
-On the OPNsense target, as root:
+在 OPNsense 的 SSH 会话中执行：
 
 ```sh
-fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.6/opnsense-openconnect-v1.2.6-install.sh
-sh /tmp/opnsense-openconnect-install.sh
+fetch -o /tmp/opensslvpnclient-install.sh \
+  https://github.com/lihaiz/opnsense-openconnect/releases/latest/download/install.sh
+sh /tmp/opensslvpnclient-install.sh
 ```
 
-or with `curl`:
+安装完成后打开：
+
+```text
+VPN -> OpenSSL VPN Client
+```
+
+安装脚本会完成以下操作：
+
+1. 下载并校验 Release 中的原生 `.pkg`。
+2. 如果检测到旧版覆盖式部署，先停止旧管理器并恢复官方 `os-openconnect` 文件。
+3. 安装独立的 `os-opensslvpnclient` 包。
+4. 将旧 `OPNsense/openconnect` 实例迁移到
+   `OPNsense/opensslvpnclient`，保留 UUID、配置和旧节点以便回滚。
+5. 刷新 configd、插件模板和实例状态。
+
+### 从旧版升级
+
+旧版 `v1.x` 的配置会在首次安装 `2.0.0` 时自动迁移。迁移前的备份位于：
+
+```text
+/root/config.xml.bak-before-opensslvpnclient
+/root/config.xml.bak-opensslvpnclient-<时间戳>
+/root/opensslvpnclient-migration-backup
+```
+
+旧插件目录中的文件也会保留，方便回滚。迁移只复制实例配置，不会删除旧节点。
+
+## 升级
+
+安装 `2.0.0` 或更高版本后，可以直接执行：
 
 ```sh
-curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.6/opnsense-openconnect-v1.2.6-install.sh
-sh /tmp/opnsense-openconnect-install.sh
+opensslvpnclient-update
 ```
 
-The installer is self-contained: it installs the package dependencies
-(`os-openconnect`, `openconnect`, `vpnc-scripts`), copies the custom scripts and
-the bundled `unispoke` FreeBSD binary, prepares `/conf/config.xml`, reloads
-configd, and starts the manager. You do not need to download or unpack anything
-else.
-
-### Verify the download (optional)
+指定版本：
 
 ```sh
-sha256 /tmp/opnsense-openconnect-install.sh
-# Compare with the checksum published on the v1.2.6 GitHub release.
+VERSION=2.0.0 opensslvpnclient-update
 ```
 
-### Build from source (alternative)
+也可以继续使用 Release 的 `install.sh`，效果相同。升级会保留配置文件、实例
+UUID 和 VPN 凭据，不会重新创建实例。
+
+## 实例配置
+
+在 `VPN -> OpenSSL VPN Client` 添加实例：
+
+| 字段 | 说明 |
+| --- | --- |
+| VPN Server | 主机名或 IP，可带非标准端口，例如 `vpn.example.com:6443` |
+| Username / Password | VPN 登录凭据，保存在本机 `config.xml` |
+| Interface id | 可选，例如 `ocvpn1`；留空会按实例顺序自动分配 |
+| Protocol | OpenConnect 协议或 `Huawei SecoClient (UniSpoke)` |
+| Group Name | OpenConnect 认证组，未填时默认 `all` |
+| Use as gateway interface | 只有需要策略路由时才勾选 |
+
+华为 SVN 网关通常使用自签名证书；如果连接时报证书名称不匹配，勾选
+`Skip TLS certificate verification`。
+
+保存后点击 Apply，管理器会启动所有已启用实例。每个实例的重连间隔最长 60 秒，
+重连成功后会重新计算 NAT，无需手工点击一次按钮。
+
+## 推送到远端网段
+
+实际行为分两种：
+
+- 不勾选 `Use as gateway interface`：这是普通 VPN 客户端，只接收服务端推送的
+  路由、动态 Source NAT 和防火墙策略。物理 WAN 默认路由保持不变。
+- 勾选 `Use as gateway interface`：插件把隧道暴露给 OPNsense 网关模型，可以
+  给防火墙规则指定隧道网关或使用 `route-to (ocvpnN ?)`。同时会增加一条
+  `any` 目的地址的 Source NAT，避免策略路由流量带着 LAN 源地址进入隧道后被
+  服务端丢弃。
+
+策略路由规则不要无条件推送所有流量，除非 VPN 服务端明确允许该行为。只对指定
+别名或网段设置 `route-to`，例如：
+
+```text
+Interface: LAN
+Source: <ic>
+Destination: ! <PRIVATE_NETS>
+Gateway: OPENCONNECT HOME_GW
+```
+
+规则保存后确认：
 
 ```sh
-git clone https://github.com/lihaiz/opnsense-openconnect.git
-cd opnsense-openconnect
-python3 build.py --one-file
-sh dist/opnsense-openconnect-install.sh
+pfctl -sr | grep 'route-to (ocvpn1 ?)'
+pfctl -sn | grep ocvpn1
 ```
 
-or copy the `pkg/` directory to the target and run `sh pkg/install.sh`.
+## NAT 和路由
 
-Then add instances in `Services -> OpenConnect`. Source NAT is generated
-automatically after each connection establishes and pushed routes appear.
+插件只维护自己拥有的 NAT 规则，UUID 前缀为 `osvpn-`，描述包含：
 
-## Verification
+```text
+LAN to remote via OpenSSL VPN client tunnel ocvpnN MASQ
+LAN to internet via OpenSSL VPN client tunnel ocvpnN MASQ
+```
+
+用户自己创建的 NAT 规则不会被修改或删除。NAT 目的网段来自
+`netstat -rn -f inet` 中实际指向隧道接口的路由，因此 VPN 服务端更换推送网段后
+会自动更新。
+
+## 重复 rc.d 脚本
+
+FreeBSD 启动时会执行 `/usr/local/etc/rc.d` 中每个带有 `# PROVIDE:` 的可执行
+脚本。旧版调试留下的
+`opnsense-opensslvpnclient.bak-...`、`.bak2` 等副本会在重启时再启动一套客户端，
+导致隧道、默认路由和 NAT 互相覆盖。
+
+管理器只隔离本插件自己的重复脚本，不碰官方 `opnsense-openconnect`：
+
+```text
+/usr/local/etc/rc.d.disabled-opensslvpnclient-backups/
+```
+
+文件只会被移动，不会被删除。安装旧版时留下的官方插件重复脚本由安装脚本移入
+同一隔离目录。
+
+## 验证
 
 ```sh
-/usr/local/opnsense/scripts/OPNsense/Openconnect/run_instances.py status
-pfctl -sn | grep 'nat on ocvpn'
+# 进程、实例和状态
+/usr/local/opnsense/scripts/OPNsense/Opensslvpnclient/run_instances.py status
+
+# 隧道地址和接口
+ifconfig ocvpn1
+
+# VPN 服务端实际推送的路由
+netstat -rn -f inet | grep ocvpn1
+
+# 动态 NAT
+pfctl -sn | grep ocvpn1
+
+# 远端网段连通性
+ping -c 4 192.168.31.254
+
+# 插件的配置、服务和文件归属
+pkg info os-opensslvpnclient
+service opnsense-opensslvpnclient status
 ```
 
-## Security notes
+如果需要证明某个客户端的实际出口，请在来源主机上执行 `ping`、`curl` 或
+`traceroute`，并同时观察 OPNsense 的 `pfctl -vsr` 状态。仅看到 pf 规则或计数器
+不能等同于客户端主机级验证。
 
-- VPN credentials are entered in the OPNsense GUI and stored in that device's
-  configuration; do not commit configuration backups to this repository.
-- The installer does not create VPN instances or NAT rules by itself.
-- Dynamic NAT is skipped when no local IPv4 network can be detected.
+## 配置文件和数据
 
-## 中文说明
+```text
+/usr/local/etc/opensslvpnclient/        # 每个实例的私有配置和凭据
+/var/run/opensslvpnclient.<iface>.log  # 实例日志
+/var/run/opensslvpnclient.pid           # 聚合服务 PID
+/conf/config.xml                        # 实例和 NAT 的持久配置
+```
 
-把本机上跑通的 "OpenConnect (AnyConnect/SSL VPN) 客户端多实例" 方案打包，方便移植到
-其它 OPNsense 机器。本方案是对官方单实例插件 os-openconnect 的重度定制版。
+凭据会出现在 OPNsense 配置中。不要提交 `config.xml`、备份或日志到公开仓库，
+也不要把 VPN 密码写进 README、CI 或 issue。
 
-## 能力
-- GUI: Services -> OpenConnect 里可增删多个实例，每个实例独立
-  server / user / password / authgroup / 接口名(interface) / 协议。
-- 两种协议后端：
-  - **OpenConnect**：Cisco AnyConnect、Juniper、Pulse、GlobalProtect、F5、
-    Fortinet、Array。
-  - **UniSpoke**（协议选项 `secoclient`）：Huawei SecoClient / SVN SSL VPN，
-    同时支持华为 UniVPN 的 **Legacy** 与 **V1** 两种协议，自带原生 TUN 模式。
-    华为 SVN 网关（含老式 Legacy 与 V1）请选 `Huawei SecoClient (UniSpoke)`，
-    mode/transport 自动探测，需要时可逐实例强制指定。
-    > 华为 SVN 网关几乎都下发自签名、无 SAN 的设备证书（CN 形如
-    `LOCAL-xxxxxxxxxxxx`），因此 TLS 校验会报 `x509: certificate is not valid for
-    any names`。这种网关必须勾选实例里的 **Skip TLS certificate verification**
-    （`allowinsecure` 字段）；对 UniSpoke 它对应 `-insecure`，是必选项，不是可选项。
-- 每个实例用**自己的接口名**，由 vpnc-instance.sh 把内核分配的 tunN 改名成该接口名，
-  让 pf/NAT 能识别接口（UniSpoke 后端直接按该接口名创建 TUN，无需改名）。
-- 启动脚本**保留物理 WAN 默认路由**，所以 mihomo 翻墙、百度直连都不受影响（split tunnel）。
-- **NAT 是动态的**：run_instances.py 每次启停后，从 netstat -rn -f inet 读取每个隧道接口
-  当前承载的远端网段（即 VPN 服务端实际推送的路由），据此生成/更新 Source NAT
-  （Firewall -> Source NAT，OPNsense.Firewall.Filter.snatrules.rule；源=内网网段，
-  目的=推送网段，接口=对应隧道接口）。**不写死任何远端网段**，换任意实例/服务端都会自动生效。
-- run_instances.py 内置 cleanup_legacy()：开机/每次启停都会清掉官方单实例遗留
-  (run.sh 守护、tun30000/ocvpn0 空壳接口、旧 openconnect.pid/log)。
-- **重复 rc.d 脚本会被隔离**：FreeBSD 开机时 `/etc/rc` 会执行
-  `/usr/local/etc/rc.d` 下**每个**带 `# PROVIDE:` 且可执行的脚本，而 rc.subr 只跳过
-  精确后缀 `.bak` / `.orig`。调试时手工留下的
-  `opnsense-openconnect.bak-2026...`、`opnsense-openconnect.bak2` 这类副本因此每次
-  重启都会再起一套客户端，互相抢隧道接口、默认路由和 NAT 规则 —— 这正是
-  “重启后 VPN 连上但访问不到远端”的根因。安装器和每次管理动作都会把这类文件移到
-  `/usr/local/etc/rc.d.disabled-openconnect-backups`，**只移动、不删除**。
-- **自动重连后会重新刷新 Source NAT**：runner 自行重连成功后会调用
-  `run_instances.py nat` 重新按当前推送路由生成 NAT，避免隧道恢复后远端网段
-  仍不可达、必须手动点一次按钮才通。
-- **可选策略路由出网**：纯 VPN 客户端只需接收服务端推送的路由，保持实例里的
-  **Use as gateway interface** 不勾选即可。需要把指定客户端按防火墙策略送进隧道时，
-  在 `Services -> OpenConnect` 编辑实例并勾选它；开关保存在实例记录中，保存配置、
-  重连和重启后都不会丢失。启用后插件才会把隧道暴露给 OPNsense 网关模型，并额外
-  生成一条目的为 `any` 的 Source NAT。否则策略路由的流量仍以 `192.168.30.x`
-  源地址进入隧道，会被 VPN 服务端丢弃 —— 表现为“隧道已连接、规则也命中，但客户端
-  完全上不了网”。该规则只在启用网关接口时才生成，不影响未做策略路由的部署。
-- 主页 Services 状态支持多实例：只要任一实例在线就显示 running；状态来自
-  `/var/run/openconnect.pid` 聚合 PID 文件，全部停止时该文件自动删除。
+## 从源码构建
 
-## 依赖（目标机需先装）
-- 官方插件 os-openconnect（提供 GUI 骨架 + version + rc.d + actions 的包归属）
-- openconnect（隧道二进制）
-- vpnc-scripts（vpnc-script）
-  安装: pkg install os-openconnect openconnect vpnc-scripts
-  或 GUI: System -> Firmware -> Plugins 搜 openconnect。
-
-> UniSpoke 二进制（华为 SecoClient/SVN 后端）已随本包内置（`pkg/bin/unispoke`，
-> FreeBSD amd64），安装时自动放到 `/usr/local/sbin/unispoke`，无需单独安装。
-
-## 本包内容
-- pkg/custom/  真正生效的定制文件（覆盖到目标机对应路径）
-  - run_instances.py    多实例管理器（start/stop/restart/status/sync + cleanup_legacy + 动态 NAT）
-  - run-instance.sh     daemon 包装，导出 OC_IFACE
-  - run-unispoke.sh     UniSpoke 后端 daemon 包装（密码走 UNISPOKE_PASSWORD 环境变量）
-  - vpnc-instance.sh    openconnect 的 --script，做 tunN->interface 改名 + 保留 WAN 默认路由
-  - rc.d/opnsense-openconnect   启动入口
-  - actions_openconnect.conf    configd action（GUI 按钮 / API 调用）
-  - inc/openconnect.inc         OPNsense 服务注册（Services 状态使用聚合 PID）
-  - templates/...               rc.conf.d 开关模板
-  - GUI: instances.volt, dialogInstance.xml, forms/instances.xml（实例增删改查界面）
-- pkg/bin/unispoke     内置的 UniSpoke FreeBSD amd64 二进制（华为 SecoClient/SVN 后端）
-- pkg/config/  参考片段（说明文件，安装器不写入实例/NAT）
-- install.sh   一键：拷 custom 文件 -> 准备 config -> configd 重载 -> 启动
-- pkg/apply_config.py  通用安装器：不写任何实例/NAT/网段（LAN 网段自动识别）
-
-## 安装步骤（目标机 root，SSH）
-
-### 一键安装（推荐）
-
-在 OPNsense 上以 root 执行下面任一条命令即可。安装脚本是自包含的：会自动安装依赖
-（os-openconnect、openconnect、vpnc-scripts）、拷贝定制脚本、准备 /conf/config.xml、
-重载 configd 并启动，无需手动传包。
-
-fetch（FreeBSD 原生）：
+构建必须在 FreeBSD/OPNsense 兼容环境执行。仓库提供原生包构建脚本：
 
 ```sh
-fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.6/opnsense-openconnect-v1.2.6-install.sh
-sh /tmp/opnsense-openconnect-install.sh
+VERSION=2.0.0 sh scripts/build_native_pkg.sh
 ```
 
-或 curl：
+生成的文件在 `dist/`：
+
+```text
+os-opensslvpnclient-2.0.0.pkg
+os-opensslvpnclient-2.0.0.pkg.sha256
+install.sh
+pkg-version.txt
+version.json
+```
+
+也可以在本地运行纯逻辑回归测试：
 
 ```sh
-curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.6/opnsense-openconnect-v1.2.6-install.sh
-sh /tmp/opnsense-openconnect-install.sh
+python3 -m unittest discover -s tests -v
 ```
 
-安装前校验下载文件（可选）：
+## 代码结构
 
-```sh
-sha256 /tmp/opnsense-openconnect-install.sh
-# 与 v1.2.6 GitHub Release 页面公布的校验值比较。
+```text
+ports/security/opensslvpnclient/  # OPNsense 插件打包源
+scripts/build_native_pkg.sh        # FreeBSD 原生包构建
+scripts/install.sh                 # Release 引导安装
+scripts/update.sh                  # opensslvpnclient-update 实现
+tests/                             # 配置、迁移、NAT、隔离和打包测试
 ```
 
-### 从源码安装（备选）
+## 许可证
 
-```sh
-git clone https://github.com/lihaiz/opnsense-openconnect.git
-cd opnsense-openconnect
-python3 build.py --one-file
-sh dist/opnsense-openconnect-install.sh
-```
-
-或把 `pkg/` 目录拷到目标机后执行：`sh pkg/install.sh`。
-
-### 添加实例并验证
-
-1. 在 GUI 的 Services -> OpenConnect 添加实例（server/user/password/interface/协议）。
-   Source NAT 会自动按该实例推送的路由生成，无需手写网段。
-2. 验证：
-   - `/usr/local/opnsense/scripts/OPNsense/Openconnect/run_instances.py status`
-   - `ifconfig <interface>` 有隧道 IP
-   - `pfctl -sn | grep <interface>` 能看到动态生成的 NAT 规则
-
-## 移植注意事项（务必按目标机实际改）
-- **LAN 网段**：无需手动设置。run_instances.py 的 _lan_net() 会从 config.xml 的 <interfaces>/<lan> 自动识别本机内网段。
-- **接口名**：FreeBSD 接口组名不能以数字结尾，改名靠 vpnc-instance.sh 完成；每个实例单独命名。
-- **authgroup**：ocserv 需要指定认证组。多实例连同同一 ocserv 通常受并发限制（常=1），
-  多实例请用不同用户名。
-- 只改了脚本/配置，不改 openconnect 二进制（用系统 pkg 提供的）。
+本项目的许可证见 [LICENSE](LICENSE)。内置 UniSpoke 的第三方声明和 MIT 文本
+见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

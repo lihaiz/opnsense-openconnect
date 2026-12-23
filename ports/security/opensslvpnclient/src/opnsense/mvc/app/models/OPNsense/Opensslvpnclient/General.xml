@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model>
+    <mount>//OPNsense/opensslvpnclient</mount>
+    <description>OpenSSL VPN client configuration</description>
+    <version>2.0.0</version>
+    <items>
+        <instances>
+            <instance type="ArrayField">
+                <enabled type="BooleanField">
+                    <Default>0</Default>
+                    <Required>Y</Required>
+                </enabled>
+                <name type="TextField">
+                    <Required>N</Required>
+                    <Mask>/^[a-zA-Z0-9._\-]{0,64}$/</Mask>
+                    <ValidationMessage>Name may only contain a-zA-Z0-9._- (max 64).</ValidationMessage>
+                </name>
+                <server type="TextField">
+                    <Required>Y</Required>
+                    <Mask>/\S*/</Mask>
+                    <ValidationMessage>Please provide an IP address or hostname without spaces.</ValidationMessage>
+                </server>
+                <user type="TextField">
+                    <Required>Y</Required>
+                    <Mask>/^[a-zA-Z0-9.\@_\-:\/]{0,64}$/</Mask>
+                    <ValidationMessage>Please provide a valid username.</ValidationMessage>
+                </user>
+                <password type="TextField">
+                    <Required>N</Required>
+                </password>
+                <servercert type="TextField">
+                    <Required>N</Required>
+                    <Mask>/^([a-zA-Z0-9\/\+\=]){40,64}$/u</Mask>
+                    <ValidationMessage>Please provide a valid certificate hash.</ValidationMessage>
+                </servercert>
+                <hash type="OptionField">
+                    <Default>sha256</Default>
+                    <Required>Y</Required>
+                    <OptionValues>
+                        <sha256>SHA256</sha256>
+                        <sha1>SHA1</sha1>
+                        <pin-sha256>PIN-SHA256</pin-sha256>
+                    </OptionValues>
+                </hash>
+                <group type="TextField">
+                    <Required>N</Required>
+                    <Mask>/^[() a-zA-Z0-9._-]{0,64}$/</Mask>
+                    <ValidationMessage>Please provide a valid group name.</ValidationMessage>
+                </group>
+                <clientcertificate type="CertificateField">
+                    <Type>cert</Type>
+                    <Required>N</Required>
+                </clientcertificate>
+                <tokenmode type="OptionField">
+                    <Required>N</Required>
+                    <OptionValues>
+                        <rsa>RSA SecurID</rsa>
+                        <totp>TOTP</totp>
+                        <hotp>HOTP</hotp>
+                        <oidc>OpenIDConnect</oidc>
+                    </OptionValues>
+                </tokenmode>
+                <tokensecret type="TextField">
+                    <Required>N</Required>
+                </tokensecret>
+                <allowinsecure type="BooleanField">
+                    <Default>0</Default>
+                    <Required>Y</Required>
+                </allowinsecure>
+                <protocol type="OptionField">
+                    <Default>anyconnect</Default>
+                    <Required>Y</Required>
+                    <OptionValues>
+                        <anyconnect>Cisco AnyConnect</anyconnect>
+                        <nc>Juniper</nc>
+                        <pulse>Pulse Connect Secure</pulse>
+                        <gp>Palo Alto Networks GlobalProtect</gp>
+                        <f5>F5 Big-IP</f5>
+                        <fortinet>Fortinet Fortigate</fortinet>
+                        <array>Array Networks AG</array>
+                        <secoclient>Huawei SecoClient (UniSpoke)</secoclient>
+                    </OptionValues>
+                </protocol>
+                <interface type="TextField">
+                    <Required>N</Required>
+                    <Mask>/^[a-z][a-z0-9]{0,14}$/</Mask>
+                    <ValidationMessage>Interface id, for example ocvpn1 (auto-assigned if empty).</ValidationMessage>
+                </interface>
+                <mode type="OptionField">
+                    <Required>N</Required>
+                    <Default>auto</Default>
+                    <OptionValues>
+                        <auto>Auto-detect</auto>
+                        <legacy>Legacy</legacy>
+                        <v1>V1</v1>
+                    </OptionValues>
+                </mode>
+                <transport type="OptionField">
+                    <Required>N</Required>
+                    <Default>auto</Default>
+                    <OptionValues>
+                        <auto>Auto-detect</auto>
+                        <udp>UDP</udp>
+                        <tcp>TCP/TLS</tcp>
+                    </OptionValues>
+                </transport>
+                <gateway_interface type="BooleanField">
+                    <Default>0</Default>
+                    <Required>N</Required>
+                </gateway_interface>
+            </instance>
+        </instances>
+    </items>
+</model>

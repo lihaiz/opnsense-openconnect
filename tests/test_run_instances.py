@@ -16,7 +16,10 @@ fcntl_stub.LOCK_UN = 8
 fcntl_stub.flock = lambda *_args, **_kwargs: None
 sys.modules.setdefault('fcntl', fcntl_stub)
 
-MODULE_PATH = pathlib.Path(__file__).parents[1] / 'pkg/custom/run_instances.py'
+MODULE_PATH = pathlib.Path(__file__).parents[1] / (
+    'ports/security/opensslvpnclient/src/opnsense/scripts/'
+    'OPNsense/Opensslvpnclient/run_instances.py'
+)
 SPEC = importlib.util.spec_from_file_location('run_instances', MODULE_PATH)
 manager = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manager)
@@ -27,9 +30,15 @@ def row(pid, ppid, command, pgid=None, sid=None):
             'sid': sid or pid, 'command': command}
 
 
-OPENCONNECT = '/usr/local/sbin/openconnect'
+OPENCONNECT = manager.BIN
 RUNNER = manager.RUNNER
-CONF = '/usr/local/etc/openconnect/ocvpn1.conf'
+CONF = '/usr/local/etc/opensslvpnclient/ocvpn1.conf'
+
+
+def rc_provide_line():
+    # os.access(X_OK) is true for every existing file on Windows, so use the
+    # content gate there to keep the quarantine tests platform-independent.
+    return '# PROVIDE:' if os.name == 'posix' else '# PROVIDE: plugin\n'
 
 
 class ProcessIdentityTests(unittest.TestCase):
@@ -38,7 +47,7 @@ class ProcessIdentityTests(unittest.TestCase):
 
     def test_exact_process_chain_is_clean(self):
         rows = [
-            row(100, 1, 'daemon: openconnect-ocvpn1[100] (daemon)'),
+            row(100, 1, 'daemon: opensslvpnclient-ocvpn1[100] (daemon)'),
             row(101, 100, '%s ocvpn1' % RUNNER),
             row(102, 101, '%s --config=%s https://vpn.example' % (OPENCONNECT, CONF)),
         ]
@@ -48,7 +57,7 @@ class ProcessIdentityTests(unittest.TestCase):
 
     def test_duplicate_clients_are_not_clean(self):
         rows = [
-            row(100, 1, 'daemon: openconnect-ocvpn1[100] (daemon)'),
+            row(100, 1, 'daemon: opensslvpnclient-ocvpn1[100] (daemon)'),
             row(101, 100, '%s ocvpn1' % RUNNER),
             row(102, 101, '%s --config=%s https://vpn.example' % (OPENCONNECT, CONF)),
             row(202, 1, '%s --config=%s https://vpn.example' % (OPENCONNECT, CONF)),
@@ -59,7 +68,7 @@ class ProcessIdentityTests(unittest.TestCase):
     def test_similar_interface_is_not_claimed(self):
         rows = [
             row(102, 1, '%s --config=%s https://vpn.example' % (
-                OPENCONNECT, '/usr/local/etc/openconnect/ocvpn10.conf')),
+                OPENCONNECT, '/usr/local/etc/opensslvpnclient/ocvpn10.conf')),
             row(103, 1, '%s ocvpn10' % RUNNER),
         ]
         self.assertEqual(manager.instance_processes(self.inst, rows), {
@@ -74,8 +83,9 @@ class ProcessIdentityTests(unittest.TestCase):
 
     def test_parse_process_table_preserves_command_spaces(self):
         rows = manager.parse_process_table(
-            ' 10  1  10  10 daemon: openconnect-ocvpn1[10] (daemon)\n')
-        self.assertEqual(rows[0]['command'], 'daemon: openconnect-ocvpn1[10] (daemon)')
+            ' 10  1  10  10 daemon: opensslvpnclient-ocvpn1[10] (daemon)\n')
+        self.assertEqual(rows[0]['command'],
+                         'daemon: opensslvpnclient-ocvpn1[10] (daemon)')
 
     def test_unispoke_requires_exact_vpn_name_option(self):
         inst = {'iface': 'ocvpn1', 'protocol': 'secoclient'}
@@ -155,8 +165,8 @@ class ConfigurationTests(unittest.TestCase):
     def test_duplicate_interface_is_rejected(self):
         root = ET.Element('opnsense')
         opnsense = ET.SubElement(root, 'OPNsense')
-        openconnect = ET.SubElement(opnsense, 'openconnect')
-        instances = ET.SubElement(openconnect, 'instances')
+        plugin = ET.SubElement(opnsense, 'opensslvpnclient')
+        instances = ET.SubElement(plugin, 'instances')
         for _ in range(2):
             node = ET.SubElement(instances, 'instance')
             ET.SubElement(node, 'interface').text = 'ocvpn1'
@@ -177,22 +187,6 @@ class InterfaceCleanupTests(unittest.TestCase):
         finally:
             manager.destroy_interface = original
         self.assertEqual(calls, ['ocvpn1'])
-
-    def test_legacy_cleanup_keeps_addressed_interface(self):
-        calls = []
-        originals = (manager.process_table, manager.terminate,
-                     manager.interface_is_empty, manager.destroy_interface)
-        manager.process_table = lambda: []
-        manager.terminate = lambda *_args, **_kwargs: None
-        manager.interface_is_empty = lambda iface: False
-        manager.destroy_interface = lambda iface: calls.append(iface)
-        try:
-            manager.cleanup_legacy()
-        finally:
-            (manager.process_table, manager.terminate,
-             manager.interface_is_empty, manager.destroy_interface) = originals
-        self.assertEqual(calls, [])
-
 
 class NatTests(unittest.TestCase):
     def make_root(self):
@@ -219,14 +213,14 @@ class NatTests(unittest.TestCase):
         self.assertEqual(user_rule.find('interface').text, 'ocvpn1')
         self.assertEqual(len(snat.findall('rule')), 2)
         owned = [r for r in snat.findall('rule')
-                 if r.get('uuid') == 'ocvpn-ocvpn1']
+                 if r.get('uuid') == 'osvpn-ocvpn1']
         self.assertEqual(len(owned), 1)
         self.assertEqual(owned[0].find('destination_net').text,
                          '192.168.31.0/24')
 
     def test_only_owned_stale_rule_is_removed(self):
         root, snat = self.make_root()
-        owned = self.rule(snat, 'ocvpn-ocvpn1', 'ocvpn1',
+        owned = self.rule(snat, 'osvpn-ocvpn1', 'ocvpn1',
                           manager.nat_desc('ocvpn1'))
         user_rule = self.rule(snat, 'user-uuid', 'ocvpn1', 'my policy')
         manager.reconcile_nat(root, [], {}, '192.168.30.0/24')
@@ -247,8 +241,8 @@ class EgressNatTests(unittest.TestCase):
         # The flag lives on the plugin's instance record, never on the
         # generated interface node (plugins_interfaces() would overwrite it).
         opnsense = ET.SubElement(root, 'OPNsense')
-        openconnect = ET.SubElement(opnsense, 'openconnect')
-        instances = ET.SubElement(openconnect, 'instances')
+        plugin = ET.SubElement(opnsense, 'opensslvpnclient')
+        instances = ET.SubElement(plugin, 'instances')
         instance = ET.SubElement(instances, 'instance', uuid='i1')
         ET.SubElement(instance, 'interface').text = 'ocvpn1'
         ET.SubElement(instance, 'gateway_interface').text = gateway_interface
@@ -265,9 +259,9 @@ class EgressNatTests(unittest.TestCase):
             root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
         self.assertTrue(changed)
         found = self.rules(snat)
-        self.assertIn('ocvpn-ocvpn1', found)
-        self.assertIn('ocvpn-egress-ocvpn1', found)
-        egress = found['ocvpn-egress-ocvpn1']
+        self.assertIn('osvpn-ocvpn1', found)
+        self.assertIn('osvpn-egress-ocvpn1', found)
+        egress = found['osvpn-egress-ocvpn1']
         self.assertEqual(egress.find('destination_net').text, 'any')
         self.assertEqual(egress.find('interface').text, 'ocvpn1')
         self.assertEqual(egress.find('source_net').text, '192.168.30.0/24')
@@ -278,18 +272,19 @@ class EgressNatTests(unittest.TestCase):
         root, snat = self.make_root('0')
         manager.reconcile_nat(
             root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
-        self.assertNotIn('ocvpn-egress-ocvpn1', self.rules(snat))
+        self.assertNotIn('osvpn-egress-ocvpn1', self.rules(snat))
 
     def test_egress_rule_removed_when_gateway_disabled(self):
         root, snat = self.make_root('1')
         manager.reconcile_nat(
             root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
-        node = root.find('OPNsense/openconnect/instances/instance/gateway_interface')
+        node = root.find(
+            'OPNsense/opensslvpnclient/instances/instance/gateway_interface')
         node.text = '0'
         manager.reconcile_nat(
             root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
-        self.assertNotIn('ocvpn-egress-ocvpn1', self.rules(snat))
-        self.assertIn('ocvpn-ocvpn1', self.rules(snat))
+        self.assertNotIn('osvpn-egress-ocvpn1', self.rules(snat))
+        self.assertIn('osvpn-ocvpn1', self.rules(snat))
 
     def test_interface_node_flag_is_ignored(self):
         """A stale interface-node flag must not be mistaken for the opt-in."""
@@ -298,15 +293,16 @@ class EgressNatTests(unittest.TestCase):
         ET.SubElement(interface, 'gateway_interface').text = '1'
         manager.reconcile_nat(
             root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
-        self.assertNotIn('ocvpn-egress-ocvpn1', self.rules(snat))
+        self.assertNotIn('osvpn-egress-ocvpn1', self.rules(snat))
 
     def test_empty_interface_uses_runtime_assigned_name(self):
         """The PHP runtime derives ocvpn1 when the GUI interface is blank."""
         root, snat = self.make_root('1')
-        root.find('OPNsense/openconnect/instances/instance/interface').text = ''
+        root.find(
+            'OPNsense/opensslvpnclient/instances/instance/interface').text = ''
         manager.reconcile_nat(
             root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
-        self.assertIn('ocvpn-egress-ocvpn1', self.rules(snat))
+        self.assertIn('osvpn-egress-ocvpn1', self.rules(snat))
 
     def test_user_rule_with_any_destination_is_never_claimed(self):
         root, snat = self.make_root('1')
@@ -356,26 +352,26 @@ class QuarantineTests(unittest.TestCase):
         path = self.rc / name
         body = '#!/bin/sh\n'
         if provide:
-            body += '# PROVIDE: opnsense-openconnect\n'
+            body += rc_provide_line()
         path.write_text(body)
         path.chmod(mode)
         return path
 
     def test_timestamped_and_numbered_backups_are_quarantined(self):
-        for name in ('opnsense-openconnect.bak-20261113130523',
-                     'opnsense-openconnect.bak2-20261113130844',
-                     'opnsense-openconnect.bak3-20261113131437',
-                     'opnsense-openconnect.old'):
+        for name in ('opnsense-opensslvpnclient.bak-20261113130523',
+                     'opnsense-opensslvpnclient.bak2-20261113130844',
+                     'opnsense-opensslvpnclient.bak3-20261113131437',
+                     'opnsense-opensslvpnclient.old'):
             self.script(name)
-        self.script('opnsense-openconnect')
+        self.script('opnsense-opensslvpnclient')
         moved = manager.quarantine_duplicate_rc_scripts()
         self.assertEqual(sorted(moved), [
-            'opnsense-openconnect.bak-20261113130523',
-            'opnsense-openconnect.bak2-20261113130844',
-            'opnsense-openconnect.bak3-20261113131437',
-            'opnsense-openconnect.old'])
+            'opnsense-opensslvpnclient.bak-20261113130523',
+            'opnsense-opensslvpnclient.bak2-20261113130844',
+            'opnsense-opensslvpnclient.bak3-20261113131437',
+            'opnsense-opensslvpnclient.old'])
         self.assertEqual(sorted(p.name for p in self.rc.iterdir()),
-                         ['opnsense-openconnect'])
+                         ['opnsense-opensslvpnclient'])
         # Nothing is deleted: the backups remain available for the operator.
         self.assertEqual(len(list(self.disabled.iterdir())), 4)
 
@@ -384,9 +380,9 @@ class QuarantineTests(unittest.TestCase):
         # existing file, so the permission gate can only be asserted on POSIX.
         created = 2
         if os.name == 'posix':
-            self.script('opnsense-openconnect.bak-1', mode=0o644)
+            self.script('opnsense-opensslvpnclient.bak-1', mode=0o644)
             created += 1
-        self.script('opnsense-openconnect.bak-2', provide=False)
+        self.script('opnsense-opensslvpnclient.bak-2', provide=False)
         self.script('openvpn.bak-1')
         self.assertEqual(manager.quarantine_duplicate_rc_scripts(), [])
         self.assertEqual(len(list(self.rc.iterdir())), created)
@@ -398,7 +394,6 @@ class NatRefreshTests(unittest.TestCase):
         originals = (manager.load_instances, manager.sync_nat,
                      manager.reload_filter,
                      manager.quarantine_duplicate_rc_scripts,
-                     manager.cleanup_legacy,
                      manager.cleanup_stale_supervisors)
         manager.load_instances = lambda **kwargs: calls.append(
             ('load', kwargs.get('validate'))) or []
@@ -406,13 +401,12 @@ class NatRefreshTests(unittest.TestCase):
         manager.reload_filter = lambda: calls.append(('reload',))
         manager.quarantine_duplicate_rc_scripts = lambda: calls.append(
             ('quarantine',)) or []
-        manager.cleanup_legacy = lambda: calls.append(('legacy',))
         manager.cleanup_stale_supervisors = lambda: calls.append(('stale',))
         try:
             self.assertEqual(manager._run_action('nat'), 0)
         finally:
             (manager.load_instances, manager.sync_nat, manager.reload_filter,
-             manager.quarantine_duplicate_rc_scripts, manager.cleanup_legacy,
+             manager.quarantine_duplicate_rc_scripts,
              manager.cleanup_stale_supervisors) = originals
         # A background refresh must never start, stop or kill anything.
         self.assertEqual(calls, [('load', False), ('quarantine',),

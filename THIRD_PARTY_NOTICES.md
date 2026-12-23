@@ -7,10 +7,15 @@ This package bundles a prebuilt binary of **UniSpoke** for FreeBSD amd64.
 - Copyright © 2026 NixaVulpi
 
 UniSpoke is an experimental Leagsoft UniVPN (Huawei SVN) SSL VPN client that
-implements both the Legacy and V1 protocols. The vendored source is patched to
-add FreeBSD TUN support (see `pkg/bin/README.unispoke.md`). The binary is
-installed to `/usr/local/sbin/unispoke` and used as the `secoclient` protocol
-backend by this plugin.
+implements both the Legacy and V1 protocols. The vendored FreeBSD amd64 binary
+lives at `ports/security/opensslvpnclient/src/sbin/unispoke`, is installed to
+`/usr/local/sbin/unispoke`, and is used as the `secoclient` protocol backend by
+this plugin. The binary is copied unmodified by the package build.
+
+OpenConnect itself is not bundled. The plugin invokes the separately
+installable `security/openconnect` system package and the
+`net/vpnc-scripts` package for tunnel setup, so their licenses and notices
+remain with those packages.
 
 MIT License text:
 

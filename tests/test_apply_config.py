@@ -14,29 +14,41 @@ fcntl_stub.LOCK_UN = 8
 fcntl_stub.flock = lambda *_args, **_kwargs: None
 sys.modules.setdefault('fcntl', fcntl_stub)
 
-MODULE_PATH = pathlib.Path(__file__).parents[1] / 'pkg/apply_config.py'
-SPEC = importlib.util.spec_from_file_location('apply_config', MODULE_PATH)
-apply_config = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(apply_config)
+LEGACY_PATH = pathlib.Path(__file__).parents[1] / 'pkg/apply_config.py'
+NEW_PATH = pathlib.Path(__file__).parents[1] / (
+    'ports/security/opensslvpnclient/src/opnsense/scripts/'
+    'OPNsense/Opensslvpnclient/migrate_legacy.py'
+)
 
 
+@unittest.skipUnless(LEGACY_PATH.exists(),
+                     'legacy v1 installer is not part of the v2 source archive')
 class ApplyConfigTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            'apply_config', LEGACY_PATH)
+        cls.apply_config = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.apply_config)
+
     def test_empty_file_is_rejected_before_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / 'config.xml'
             path.write_bytes(b'')
             with open(path, 'r+b') as handle:
                 with self.assertRaises(RuntimeError):
-                    apply_config.parse_locked(handle, 'config.xml')
+                    self.apply_config.parse_locked(handle, 'config.xml')
 
     def test_locked_write_keeps_valid_xml(self):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / 'config.xml'
             path.write_text('<opnsense><OPNsense /></opnsense>')
             with open(path, 'r+b') as handle:
-                original, root = apply_config.parse_locked(handle, 'config.xml')
-                apply_config.find_or_create(root, 'OPNsense').set('version', '1.2.6')
-                apply_config.write_locked(handle, original, root)
+                original, root = self.apply_config.parse_locked(
+                    handle, 'config.xml')
+                self.apply_config.find_or_create(
+                    root, 'OPNsense').set('version', '1.2.6')
+                self.apply_config.write_locked(handle, original, root)
                 os.fsync(handle.fileno())
             parsed = ET.parse(path).getroot()
             self.assertEqual(parsed.find('OPNsense').get('version'), '1.2.6')
@@ -48,7 +60,7 @@ class ApplyConfigTests(unittest.TestCase):
             '<OPNsense><openconnect><instances><instance>'
             '<interface /></instance></instances></openconnect></OPNsense>'
             '</opnsense>')
-        self.assertTrue(apply_config.migrate_gateway_opt_in(root))
+        self.assertTrue(self.apply_config.migrate_gateway_opt_in(root))
         self.assertEqual(
             root.findtext('OPNsense/openconnect/instances/instance/gateway_interface'),
             '1')
@@ -60,7 +72,7 @@ class ApplyConfigTests(unittest.TestCase):
             '<OPNsense><openconnect><instances><instance>'
             '<interface>ocvpn1</interface><gateway_interface>0</gateway_interface>'
             '</instance></instances></openconnect></OPNsense></opnsense>')
-        self.assertFalse(apply_config.migrate_gateway_opt_in(root))
+        self.assertFalse(self.apply_config.migrate_gateway_opt_in(root))
         self.assertEqual(
             root.findtext('OPNsense/openconnect/instances/instance/gateway_interface'),
             '0')

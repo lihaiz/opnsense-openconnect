@@ -1,0 +1,12 @@
+{
+    "product_abi": "26.7",
+    "product_arch": "amd64",
+    "product_conflicts": "os-opensslvpnclient-devel",
+    "product_email": "lihaiz",
+    "product_hash": "github-release",
+    "product_id": "os-opensslvpnclient",
+    "product_name": "opensslvpnclient",
+    "product_tier": "3",
+    "product_version": "2.0.0",
+    "product_website": "https://github.com/lihaiz/opnsense-openconnect"
+}
