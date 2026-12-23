@@ -75,6 +75,17 @@ class PackagingLayoutTests(unittest.TestCase):
         self.assertIn("configdRun('opensslvpnclient sync')", controller)
         self.assertNotRegex(controller, r'\$this->reconfigure\(\)')
 
+    def test_service_status_supports_multi_instance_model(self):
+        controller = (
+            SRC / 'opnsense/mvc/app/controllers/OPNsense/'
+            'Opensslvpnclient/Api/ServiceController.php').read_text()
+        # An empty internalServiceEnabled makes the base statusAction throw.
+        self.assertNotIn("$internalServiceEnabled = '';", controller)
+        self.assertIn('protected function serviceEnabled()', controller)
+        self.assertIn('instances->instance->iterateItems()', controller)
+        self.assertIn('public function statusAction()', controller)
+        self.assertIn(r'running as pid [0-9]+', controller)
+
 
 class SyntaxTests(unittest.TestCase):
     def test_python_sources_compile(self):

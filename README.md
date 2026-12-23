@@ -57,6 +57,10 @@ VPN -> OpenSSL VPN Client
    `OPNsense/opensslvpnclient`，保留 UUID、配置和旧节点以便回滚。
 5. 刷新 configd、插件模板和实例状态。
 
+下载优先使用 FreeBSD `fetch`，遇到 GitHub 的 TLS 提前断开时自动切换到
+`curl`，启用 HTTP/1.1、IPv4 和重试；包必须通过 Release 中的 SHA256 校验后
+才会安装。
+
 ### 从旧版升级
 
 旧版 `v1.x` 的配置会在首次安装 `2.0.0` 时自动迁移。迁移前的备份位于：
@@ -80,7 +84,7 @@ opensslvpnclient-update
 指定版本：
 
 ```sh
-VERSION=2.0.0 opensslvpnclient-update
+VERSION=2.0.1 opensslvpnclient-update
 ```
 
 也可以继续使用 Release 的 `install.sh`，效果相同。升级会保留配置文件、实例
@@ -206,14 +210,14 @@ service opnsense-opensslvpnclient status
 构建必须在 FreeBSD/OPNsense 兼容环境执行。仓库提供原生包构建脚本：
 
 ```sh
-VERSION=2.0.0 sh scripts/build_native_pkg.sh
+VERSION=2.0.1 sh scripts/build_native_pkg.sh
 ```
 
 生成的文件在 `dist/`：
 
 ```text
-os-opensslvpnclient-2.0.0.pkg
-os-opensslvpnclient-2.0.0.pkg.sha256
+os-opensslvpnclient-2.0.1.pkg
+os-opensslvpnclient-2.0.1.pkg.sha256
 install.sh
 pkg-version.txt
 version.json

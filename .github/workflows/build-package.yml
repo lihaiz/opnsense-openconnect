@@ -29,7 +29,7 @@ jobs:
           run: |
             set -eu
             python3 -m unittest discover -s tests -v
-            VERSION=2.0.0
+            VERSION=2.0.1
             case "$GITHUB_REF" in
               refs/tags/v*) VERSION="${GITHUB_REF#refs/tags/v}" ;;
             esac
