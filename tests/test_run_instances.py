@@ -244,11 +244,16 @@ class NatTests(unittest.TestCase):
 class EgressNatTests(unittest.TestCase):
     def make_root(self, gateway_interface='1'):
         root = ET.Element('opnsense')
-        interfaces = ET.SubElement(root, 'interfaces')
-        node = ET.SubElement(interfaces, 'ocvpn1')
-        ET.SubElement(node, 'gateway_interface').text = gateway_interface
-        snat = ET.SubElement(ET.SubElement(ET.SubElement(ET.SubElement(
-            root, 'OPNsense'), 'Firewall'), 'Filter'), 'snatrules')
+        # The flag lives on the plugin's instance record, never on the
+        # generated interface node (plugins_interfaces() would overwrite it).
+        opnsense = ET.SubElement(root, 'OPNsense')
+        openconnect = ET.SubElement(opnsense, 'openconnect')
+        instances = ET.SubElement(openconnect, 'instances')
+        instance = ET.SubElement(instances, 'instance', uuid='i1')
+        ET.SubElement(instance, 'interface').text = 'ocvpn1'
+        ET.SubElement(instance, 'gateway_interface').text = gateway_interface
+        snat = ET.SubElement(ET.SubElement(ET.SubElement(
+            opnsense, 'Firewall'), 'Filter'), 'snatrules')
         return root, snat
 
     def rules(self, snat):
@@ -279,12 +284,29 @@ class EgressNatTests(unittest.TestCase):
         root, snat = self.make_root('1')
         manager.reconcile_nat(
             root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
-        node = root.find('interfaces/ocvpn1/gateway_interface')
+        node = root.find('OPNsense/openconnect/instances/instance/gateway_interface')
         node.text = '0'
         manager.reconcile_nat(
             root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
         self.assertNotIn('ocvpn-egress-ocvpn1', self.rules(snat))
         self.assertIn('ocvpn-ocvpn1', self.rules(snat))
+
+    def test_interface_node_flag_is_ignored(self):
+        """A stale interface-node flag must not be mistaken for the opt-in."""
+        root, snat = self.make_root('0')
+        interface = ET.SubElement(ET.SubElement(root, 'interfaces'), 'ocvpn1')
+        ET.SubElement(interface, 'gateway_interface').text = '1'
+        manager.reconcile_nat(
+            root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
+        self.assertNotIn('ocvpn-egress-ocvpn1', self.rules(snat))
+
+    def test_empty_interface_uses_runtime_assigned_name(self):
+        """The PHP runtime derives ocvpn1 when the GUI interface is blank."""
+        root, snat = self.make_root('1')
+        root.find('OPNsense/openconnect/instances/instance/interface').text = ''
+        manager.reconcile_nat(
+            root, [], {'ocvpn1': {'192.168.31.0/24'}}, '192.168.30.0/24')
+        self.assertIn('ocvpn-egress-ocvpn1', self.rules(snat))
 
     def test_user_rule_with_any_destination_is_never_claimed(self):
         root, snat = self.make_root('1')

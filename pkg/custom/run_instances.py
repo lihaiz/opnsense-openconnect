@@ -230,6 +230,7 @@ def load_instances(path=CONFIG_XML, validate=True):
             'mode': text(node, 'mode'),
             'transport': text(node, 'transport'),
             'protocol': text(node, 'protocol') or 'anyconnect',
+            'gateway_interface': text(node, 'gateway_interface') == '1',
             'iface': iface,
         }
         validate_iface(iface)
@@ -513,11 +514,23 @@ def owned_nat_rule(rule, iface=None):
 
 
 def policy_gateway_enabled(root, iface):
-    """True when the operator exposed this tunnel to OPNsense policy routing."""
-    node = root.find('interfaces/%s' % iface)
-    if node is None:
+    """True when the operator exposed this tunnel to OPNsense policy routing.
+
+    The flag lives on the plugin's own instance record, never on the generated
+    interface node: plugins_interfaces() rewrites every property declared by
+    openconnect_interfaces() on each write_config(), so an interface-node flag
+    latches to whatever it was when the config was last saved.
+    """
+    container = root.find('OPNsense/openconnect/instances')
+    if container is None:
         return False
-    return text(node, 'gateway_interface') == '1'
+    for idx, node in enumerate(container.findall('instance')):
+        # Match openconnect_instances() in the PHP runtime: an empty GUI
+        # interface field is auto-assigned from the instance order.
+        value = text(node, 'interface') or 'ocvpn%d' % (idx + 1)
+        if value == iface:
+            return text(node, 'gateway_interface') == '1'
+    return False
 
 
 def reconcile_nat(root, instances, routes, source_network):
@@ -1008,6 +1021,9 @@ def _run_action(action):
         return 0
 
     sync_nat(instances)
+    # reload_filter() re-registers dynamic interfaces before rebuilding the
+    # filter, so a policy-gateway toggle takes effect even when no tunnel
+    # process had to be restarted.
     reload_filter()
     return 0
 

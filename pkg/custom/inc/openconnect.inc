@@ -20,14 +20,18 @@
  */
 
 /**
- * True when the operator explicitly exposed the virtual interface to the
- * gateway model (Interfaces -> [tunnel] -> "Use as gateway interface").
+ * True when the operator exposed this instance to the OPNsense gateway model.
+ *
+ * The flag lives on the plugin's own instance record, not on the generated
+ * interface node: plugins_interfaces() rewrites every property declared by
+ * openconnect_interfaces() on each write_config(), so reading the value back
+ * from the interface node made the switch latch to whatever it was when the
+ * config was last saved. A tunnel that reconnected after a save silently lost
+ * its gateway and every policy route stopped working.
  */
-function openconnect_gateway_interface($iface)
+function openconnect_gateway_interface($instance)
 {
-    $configObj = \OPNsense\Core\Config::getInstance()->object();
-    $ifcfg = $configObj->interfaces->{$iface} ?? null;
-    return $ifcfg !== null && !empty($ifcfg->gateway_interface);
+    return !empty($instance->gateway_interface);
 }
 
 /**
@@ -52,7 +56,7 @@ function openconnect_instances()
             'enabled' => $enabled,
             'iface' => $iface,
             'name' => trim((string)$instance->name) ?: $iface,
-            'gateway_interface' => openconnect_gateway_interface($iface),
+            'gateway_interface' => openconnect_gateway_interface($instance),
         );
         $idx++;
     }

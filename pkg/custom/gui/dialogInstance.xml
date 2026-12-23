@@ -155,4 +155,13 @@
             <ignore>true</ignore>
         </grid_view>
     </field>
+    <field>
+        <id>instance.gateway_interface</id>
+        <label>Use as gateway interface</label>
+        <type>checkbox</type>
+        <help>Expose this tunnel to the OPNsense gateway model so firewall rules can policy-route selected clients into it. Leave off for a plain client that only uses the routes the server pushes.</help>
+        <grid_view>
+            <ignore>true</ignore>
+        </grid_view>
+    </field>
 </form>

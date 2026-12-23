@@ -34,11 +34,15 @@ and dynamic Source NAT based on the routes each VPN server actually pushes.
   never deleted.
 - Refreshes Source NAT after every supervised reconnect, so a session that
   re-establishes on its own does not leave the remote LAN unreachable.
-- Policy routing support: when an instance is exposed to the OPNsense gateway
-  model (`Interfaces -> [tunnel] -> Use as gateway interface`), the plugin adds
-  a Source NAT rule for `any` destination. Policy-routed traffic otherwise
-  leaves with the LAN source address, which the VPN server drops, so the
-  tunnel is up while every policy-routed client stays offline.
+- Optional policy routing: leave **Use as gateway interface** off for a plain
+  VPN client that only consumes the routes pushed by the server. Tick it on the
+  instance in `Services -> OpenConnect` when selected clients must be routed
+  into the tunnel by firewall policy. The choice is stored on the instance, so
+  it survives configuration saves and reconnects; the plugin then exposes the
+  tunnel to the OPNsense gateway model and adds a Source NAT rule for `any`
+  destination. Policy-routed traffic otherwise leaves with the LAN source
+  address, which the VPN server drops, so the tunnel is up while every
+  policy-routed client stays offline.
 
 ### UniSpoke backend (Huawei SecoClient / SVN)
 
@@ -62,14 +66,14 @@ field); for UniSpoke this maps to `-insecure` and is required, not optional.
 On the OPNsense target, as root:
 
 ```sh
-fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.5/opnsense-openconnect-v1.2.5-install.sh
+fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.6/opnsense-openconnect-v1.2.6-install.sh
 sh /tmp/opnsense-openconnect-install.sh
 ```
 
 or with `curl`:
 
 ```sh
-curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.5/opnsense-openconnect-v1.2.5-install.sh
+curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.6/opnsense-openconnect-v1.2.6-install.sh
 sh /tmp/opnsense-openconnect-install.sh
 ```
 
@@ -83,7 +87,7 @@ else.
 
 ```sh
 sha256 /tmp/opnsense-openconnect-install.sh
-# Compare with the checksum published on the v1.2.5 GitHub release.
+# Compare with the checksum published on the v1.2.6 GitHub release.
 ```
 
 ### Build from source (alternative)
@@ -152,10 +156,12 @@ pfctl -sn | grep 'nat on ocvpn'
 - **自动重连后会重新刷新 Source NAT**：runner 自行重连成功后会调用
   `run_instances.py nat` 重新按当前推送路由生成 NAT，避免隧道恢复后远端网段
   仍不可达、必须手动点一次按钮才通。
-- **支持策略路由出网**：把实例暴露给 OPNsense 网关模型
-  （`Interfaces -> [隧道接口] -> Use as gateway interface`）后，插件会额外生成
-  一条目的为 `any` 的 Source NAT。否则策略路由的流量仍以 `192.168.30.x` 源地址
-  进入隧道，会被 VPN 服务端丢弃 —— 表现为“隧道已连接、规则也命中，但客户端
+- **可选策略路由出网**：纯 VPN 客户端只需接收服务端推送的路由，保持实例里的
+  **Use as gateway interface** 不勾选即可。需要把指定客户端按防火墙策略送进隧道时，
+  在 `Services -> OpenConnect` 编辑实例并勾选它；开关保存在实例记录中，保存配置、
+  重连和重启后都不会丢失。启用后插件才会把隧道暴露给 OPNsense 网关模型，并额外
+  生成一条目的为 `any` 的 Source NAT。否则策略路由的流量仍以 `192.168.30.x`
+  源地址进入隧道，会被 VPN 服务端丢弃 —— 表现为“隧道已连接、规则也命中，但客户端
   完全上不了网”。该规则只在启用网关接口时才生成，不影响未做策略路由的部署。
 - 主页 Services 状态支持多实例：只要任一实例在线就显示 running；状态来自
   `/var/run/openconnect.pid` 聚合 PID 文件，全部停止时该文件自动删除。
@@ -197,14 +203,14 @@ pfctl -sn | grep 'nat on ocvpn'
 fetch（FreeBSD 原生）：
 
 ```sh
-fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.5/opnsense-openconnect-v1.2.5-install.sh
+fetch -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.6/opnsense-openconnect-v1.2.6-install.sh
 sh /tmp/opnsense-openconnect-install.sh
 ```
 
 或 curl：
 
 ```sh
-curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.5/opnsense-openconnect-v1.2.5-install.sh
+curl -fsSL -o /tmp/opnsense-openconnect-install.sh https://github.com/lihaiz/opnsense-openconnect/releases/download/v1.2.6/opnsense-openconnect-v1.2.6-install.sh
 sh /tmp/opnsense-openconnect-install.sh
 ```
 
@@ -212,7 +218,7 @@ sh /tmp/opnsense-openconnect-install.sh
 
 ```sh
 sha256 /tmp/opnsense-openconnect-install.sh
-# 与 v1.2.5 GitHub Release 页面公布的校验值比较。
+# 与 v1.2.6 GitHub Release 页面公布的校验值比较。
 ```
 
 ### 从源码安装（备选）

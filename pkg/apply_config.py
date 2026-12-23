@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 
 CONFIG = '/conf/config.xml'
 MODEL = '/usr/local/opnsense/mvc/app/models/OPNsense/Openconnect/General.xml'
-PLUGIN_VERSION = '1.2.5'
+PLUGIN_VERSION = '1.2.6'
 
 # Extra protocol backends not present in the stock os-openconnect model.
 # UniSpoke (Huawei SecoClient/SVN, Legacy + V1) is added as 'secoclient'.
@@ -69,6 +69,14 @@ def write_locked(handle, original, root):
 SECOCLIENT_FIELDS = (
     ('mode', 'Gateway mode', (('auto', 'Auto-detect'), ('legacy', 'Legacy'), ('v1', 'V1'))),
     ('transport', 'Data transport', (('auto', 'Auto-detect'), ('udp', 'UDP'), ('tcp', 'TCP/TLS'))),
+)
+
+# Per-instance opt-in for policy routing.  Default off: a plain VPN client
+# that only consumes the routes the server pushes needs no gateway at all.
+# Turning it on exposes the tunnel to the OPNsense gateway model so firewall
+# rules can route selected clients into it.
+EXTRA_INSTANCE_FIELDS = (
+    ('gateway_interface', 'BooleanField'),
 )
 
 
@@ -125,10 +133,44 @@ def patch_model():
                 if name not in existing:
                     inst.append(_option_field(name, label, choices))
                     changed = True
+            for name, kind in EXTRA_INSTANCE_FIELDS:
+                if name not in existing:
+                    el = ET.SubElement(inst, name, type=kind)
+                    default = ET.SubElement(el, 'Default')
+                    default.text = '0'
+                    changed = True
 
         if changed:
             write_locked(handle, original, root)
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    return changed
+
+
+def migrate_gateway_opt_in(root):
+    """Move the legacy interface-node opt-in onto the instance record.
+
+    Builds that only had the interface-node checkbox used that node as their
+    source of truth.  Copy it once before the first save under the new model.
+    Instances without an explicit interface are matched by their
+    runtime-derived ocvpnN name.
+    """
+    container = root.find('OPNsense/openconnect/instances')
+    if container is None:
+        return False
+    interfaces = root.find('interfaces')
+    changed = False
+    for idx, instance in enumerate(container.findall('instance')):
+        iface = (instance.findtext('interface') or '').strip() or 'ocvpn%d' % (idx + 1)
+        field = instance.find('gateway_interface')
+        legacy = interfaces.find('%s/gateway_interface' % iface) if interfaces is not None else None
+        value = (legacy.text or '').strip() if legacy is not None else ''
+        if field is None:
+            field = ET.SubElement(instance, 'gateway_interface')
+            field.text = '1' if value == '1' else '0'
+            changed = True
+        elif not (field.text or '').strip() and value == '1':
+            field.text = '1'
+            changed = True
     return changed
 
 
@@ -148,6 +190,10 @@ def main():
         oc = find_or_create(opnsense, 'openconnect')
         find_or_create(oc, 'instances')
         oc.set('version', PLUGIN_VERSION)
+
+        # One-way migration from builds that stored this opt-in on the
+        # generated interface node. Do not overwrite an explicit new value.
+        migrate_gateway_opt_in(root)
 
         # Runtime Source NAT is managed dynamically by run_instances.py. Do
         # not remove user-owned legacy rules merely because they use ocvpn*.
