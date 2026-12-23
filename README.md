@@ -84,7 +84,7 @@ opensslvpnclient-update
 指定版本：
 
 ```sh
-VERSION=2.0.1 opensslvpnclient-update
+VERSION=2.0.2 opensslvpnclient-update
 ```
 
 也可以继续使用 Release 的 `install.sh`，效果相同。升级会保留配置文件、实例
@@ -210,14 +210,14 @@ service opnsense-opensslvpnclient status
 构建必须在 FreeBSD/OPNsense 兼容环境执行。仓库提供原生包构建脚本：
 
 ```sh
-VERSION=2.0.1 sh scripts/build_native_pkg.sh
+VERSION=2.0.2 sh scripts/build_native_pkg.sh
 ```
 
 生成的文件在 `dist/`：
 
 ```text
-os-opensslvpnclient-2.0.1.pkg
-os-opensslvpnclient-2.0.1.pkg.sha256
+os-opensslvpnclient-2.0.2.pkg
+os-opensslvpnclient-2.0.2.pkg.sha256
 install.sh
 pkg-version.txt
 version.json

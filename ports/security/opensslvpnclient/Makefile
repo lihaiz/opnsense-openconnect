@@ -1,5 +1,5 @@
 PLUGIN_NAME=		opensslvpnclient
-PLUGIN_VERSION=		2.0.1
+PLUGIN_VERSION=		2.0.2
 PLUGIN_REVISION=	0
 PLUGIN_COMMENT=		Multi-instance OpenConnect and UniSpoke VPN client
 PLUGIN_DEPENDS=		openconnect vpnc-scripts

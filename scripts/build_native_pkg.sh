@@ -6,7 +6,7 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PORTDIR="$ROOT/ports/security/opensslvpnclient"
-VERSION=${VERSION:-2.0.1}
+VERSION=${VERSION:-2.0.2}
 OUTDIR=${OUTDIR:-"$ROOT/dist"}
 
 mkdir -p "$OUTDIR"
@@ -39,7 +39,7 @@ trap 'rm -rf "$STAGE" "$PKGDIR"' EXIT HUP INT TERM
 )
 
 # Keep the package metadata tied to the requested release version rather than
-# leaving a stale 2.0.1 JSON file inside every future build.
+# leaving a stale version JSON file inside every future build.
 cat > "$STAGE/usr/local/opnsense/version/opensslvpnclient" <<EOF
 {
     "product_abi": "26.7",

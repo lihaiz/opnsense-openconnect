@@ -19,8 +19,8 @@ class BuildManifestTests(unittest.TestCase):
                  'models/OPNsense/Opensslvpnclient/General.xml').read_text()
         version = (ROOT / 'ports/security/opensslvpnclient/src/opnsense/version/'
                    'opensslvpnclient').read_text()
-        self.assertIn('<version>2.0.1</version>', model)
-        self.assertIn('"product_version": "2.0.1"', version)
+        self.assertIn('<version>2.0.2</version>', model)
+        self.assertIn('"product_version": "2.0.2"', version)
 
     def test_build_generates_release_metadata_and_updater(self):
         script = (ROOT / 'scripts/build_native_pkg.sh').read_text()
@@ -55,6 +55,12 @@ class BuildManifestTests(unittest.TestCase):
             self.assertIn('fetch_quietly()', script)
             self.assertIn('curl -4 -fsSL --http1.1 --retry 5', script)
             self.assertIn('Checksum metadata is unavailable', script)
+
+    def test_release_installers_restart_configd_with_rc_script(self):
+        for name in ('install.sh', 'update.sh'):
+            script = (ROOT / 'scripts' / name).read_text()
+            self.assertNotIn('configctl configd restart', script)
+            self.assertIn('/usr/local/etc/rc.d/configd restart', script)
 
     def test_readme_documents_v2_product_not_v1_overlay(self):
         readme = (ROOT / 'README.md').read_text(encoding='utf-8')

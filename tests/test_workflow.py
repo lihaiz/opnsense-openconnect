@@ -14,7 +14,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('refs/tags/v*) VERSION="${GITHUB_REF#refs/tags/v}"', text)
         self.assertIn('env VERSION="$VERSION" sh scripts/build_native_pkg.sh',
                       text)
-        self.assertNotIn('VERSION=2.0.1 sh scripts/build_native_pkg.sh', text)
+        self.assertNotIn('VERSION=2.0.2 sh scripts/build_native_pkg.sh', text)
         self.assertIn('actions/upload-artifact@v4', text)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", text)
         self.assertIn('softprops/action-gh-release@v2', text)

@@ -124,7 +124,9 @@ if [ -f /usr/local/etc/rc.configure_plugins ]; then
     /usr/local/etc/rc.configure_plugins POST_INSTALL || true
 fi
 
-/usr/local/sbin/configctl configd restart || true
+if [ -f /usr/local/etc/rc.d/configd ]; then
+    /usr/local/etc/rc.d/configd restart
+fi
 /usr/local/sbin/configctl interface reconfigure || true
 /usr/local/sbin/configctl template reload OPNsense/Opensslvpnclient || true
 /usr/local/sbin/configctl opensslvpnclient sync || true
